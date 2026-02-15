@@ -41,7 +41,7 @@ ROLE_TIER_MAP = {
     "IT Admin": ["public", "internal", "restricted"],
 }
 
-# Triage category keywords
+# Triage category keywords (multi-label: multiple categories can match)
 CATEGORY_KEYWORDS = {
     "VPN": ["vpn"],
     "MFA": ["mfa", "2fa", "multi-factor"],
@@ -49,6 +49,8 @@ CATEGORY_KEYWORDS = {
     "Onboarding": ["onboarding", "new hire"],
     "Access": ["access", "permission", "grant", "iam", "role", "group", "shared drive", "drive", "folder", "sharepoint", "onedrive", "google drive"],
 }
+# Priority order for primary category and labels: Access > MFA > VPN > Onboarding > Other
+CATEGORY_PRIORITY = ["Access", "MFA", "VPN", "Onboarding", "Other"]
 
 # Priority keywords
 PRIORITY_KEYWORDS = {
@@ -211,16 +213,25 @@ def confidence_from_max_score(max_score: float, k: float = CONF_K) -> float:
         return 0.0
     return float(max_score / (max_score + k))
 
-def triage_issue(issue_text: str, source: str = "cli_arg") -> Dict[str, str]:
-    """Simple deterministic triage based on keywords. For github_issue, priority can come from explicit Urgency section."""
+def triage_issue(issue_text: str, source: str = "cli_arg") -> Dict[str, Any]:
+    """
+    Deterministic triage based on keywords. Supports multi-label: multiple categories can match.
+    Returns category (primary, by priority order), categories (list of matched in priority order), priority.
+    For github_issue, priority can come from explicit Urgency section.
+    """
     issue_lower = issue_text.lower()
 
-    # Determine category
-    category = "Other"
-    for cat, keywords in CATEGORY_KEYWORDS.items():
+    # Collect all matching categories in priority order (unique)
+    categories: List[str] = []
+    for cat in CATEGORY_PRIORITY:
+        if cat == "Other":
+            continue
+        keywords = CATEGORY_KEYWORDS.get(cat, [])
         if any(kw in issue_lower for kw in keywords):
-            category = cat
-            break
+            categories.append(cat)
+    if not categories:
+        categories = ["Other"]
+    category = categories[0]  # primary
 
     # Priority: for GitHub Issue Form, check explicit ### Urgency section first
     priority = "Low"
@@ -239,7 +250,7 @@ def triage_issue(issue_text: str, source: str = "cli_arg") -> Dict[str, str]:
                 priority = prio
                 break
 
-    return {"category": category, "priority": priority}
+    return {"category": category, "categories": categories, "priority": priority}
 
 def normalize_issue_text(issue_text: str, source: str) -> str:
     """
@@ -303,10 +314,16 @@ def normalize_issue_text(issue_text: str, source: str) -> str:
     return out if out else issue_text.strip()
 
 def build_proposed_actions_struct(
-    triage: Dict[str, str],
+    triage: Dict[str, Any],
     proposed_actions: List[str],
 ) -> Dict:
     category = triage.get("category", "Other")
+    categories = triage.get("categories") or [category]
+    # Ensure non-empty, no empty strings (no cat: with empty value)
+    categories = [c for c in categories if (c or "").strip()]
+    if not categories:
+        categories = ["Other"]
+        category = "Other"
     priority = triage.get("priority", "Low")
 
     # L2 only for Access (minimal scope). Everything else is L1 (auto-execute).
@@ -322,7 +339,8 @@ def build_proposed_actions_struct(
         auto_execute = True
 
     status = "status:pending-approval" if needs_approval else "status:triaged"
-    labels_to_add = [f"cat:{category}", f"prio:{priority}", status]
+    cat_labels = [f"cat:{c}" for c in categories]
+    labels_to_add = cat_labels + [f"prio:{priority}", status]
 
     assignees = []
     comment_summary = "Proposed: " + "; ".join((proposed_actions or [])[:3]) if proposed_actions else "No actions"
@@ -384,6 +402,201 @@ def _parse_proposed_plan_struct_from_comment(body: str) -> Optional[Dict]:
 def _plan_title(needs_approval: bool) -> str:
     """Title for the propose-stage GitHub comment: PENDING APPROVAL (L2) or TRIAGED (L1)."""
     return "Proposed Plan (PENDING APPROVAL)" if needs_approval else "Proposed Plan (TRIAGED)"
+
+
+def _extract_request_summary(issue_text_normalized: str, fallback: str) -> Dict[str, str]:
+    """
+    Best-effort parse of issue body (e.g. GitHub form with ### Access request details).
+    Returns dict with: request (short one-liner <=160 chars), and optionally reason, duration.
+    Omit reason/duration if not found; use fallback for request when parsing fails.
+    Header "Access request details" is matched case-insensitively with optional colon and flexible whitespace.
+    """
+    out: Dict[str, str] = {}
+    text = (issue_text_normalized or "").strip()
+    if not text:
+        out["request"] = fallback[:160] + ("..." if len(fallback) > 160 else "")
+        return out
+
+    scan = text
+    access_header = re.compile(
+        r"^###\s*Access\s+request\s+details\s*:?\s*$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    match = access_header.search(text)
+    if match:
+        after = text[match.end() :]
+        lines = after.splitlines()[:25]
+        scan = "\n".join(lines)
+
+    # duration: e.g. "3 days", "1 week", "2 months"
+    dur_match = re.search(r"\b(\d+)\s*(day|days|week|weeks|month|months)\b", scan, re.I)
+    if dur_match:
+        out["duration"] = f"{dur_match.group(1)} {dur_match.group(2).lower()}"
+
+    # reason: only accept line if it contains one of these (avoids false positives from "for")
+    reason_keywords = ("reason", "because", "business justification", "client", "presentation", "deadline")
+    for line in scan.splitlines():
+        line_stripped = line.strip()
+        line_lower = line_stripped.lower()
+        if len(line_stripped) < 200 and any(kw in line_lower for kw in reason_keywords):
+            out["reason"] = line_stripped[:200]
+            break
+
+    # request: folder/drive/resource terms
+    request_terms = ("shared drive", "drive", "folder", "sharepoint", "onedrive", "google drive", "access to", "permission")
+    request_line = ""
+    for line in scan.splitlines():
+        line_lower = line.lower()
+        if any(term in line_lower for term in request_terms):
+            request_line = line.strip()
+            break
+    if not request_line:
+        request_line = scan.splitlines()[0].strip() if scan.splitlines() else ""
+    if not request_line or len(request_line) < 3:
+        out["request"] = fallback[:160] + ("..." if len(fallback) > 160 else "")
+        return out
+
+    out["request"] = request_line[:160] + ("..." if len(request_line) > 160 else "")
+    return out
+
+
+def _render_github_plan_comment(
+    plan_title: str,
+    requester_login: str,
+    requester_role: str,
+    issue_text_normalized: str,
+    proposed_actions_struct: Dict[str, Any],
+    answer_data: Dict[str, Any],
+    retrieved: List[Dict],
+    proposal: Optional[Dict],
+    proposal_meta: Dict[str, Any],
+    llm_propose: bool,
+) -> str:
+    """
+    Build the full GitHub propose-stage comment body: header, decision, recommended steps, details.
+    Uses build_source_catalog(retrieved) for S1..Sn source map; steps get (S1, S2) style citations.
+    """
+    _, source_map_plan = build_source_catalog(retrieved)
+    valid_sids = set(source_map_plan.keys())
+
+    summary = _extract_request_summary(
+        issue_text_normalized,
+        fallback=(answer_data.get("answer") or "")[:160].strip() or "Request summary",
+    )
+    request_one = summary.get("request", "Request summary")
+    if len(request_one) > 160:
+        request_one = request_one[:160] + "..."
+
+    # Header
+    requester_display = f"@{requester_login}" if (requester_login and requester_login != "Unknown") else "Unknown"
+    lines = [
+        f"## {plan_title}",
+        "",
+        f"**Requester:** {requester_display} *({requester_role or 'Unknown'})*",
+        f"**Request:** {request_one}",
+    ]
+    if summary.get("reason"):
+        lines.append(f"**Reason:** {summary['reason']}")
+    if summary.get("duration"):
+        lines.append(f"**Duration:** {summary['duration']}")
+    lines.append("")
+
+    needs_approval = proposed_actions_struct.get("needs_approval", True)
+    risk_level = proposed_actions_struct.get("risk_level", "L2")
+    approval_role = proposed_actions_struct.get("approval_role_required") or proposed_actions_struct.get("approval_role") or "IT Admin"
+
+    # Decision section
+    lines.append("### Decision")
+    lines.append("")
+    if needs_approval:
+        lines.append(f"**Status:** 🟡 Pending {approval_role} approval ({risk_level})")
+        lines.append("")
+        first_sid = next((sid for sid in sorted(valid_sids) if sid), None)
+        why = "This request was triaged and requires approval before the bot updates issue metadata."
+        if first_sid and retrieved:
+            why = f"This request was triaged and requires approval before the bot updates issue metadata ({first_sid})."
+        lines.append(f"**Why:** {why}")
+        lines.append("")
+        lines.append("#### How to approve")
+        lines.append(f"- Only a user with the **{approval_role}** role may comment `APPROVE` on this issue.")
+        lines.append("- On approval, the bot will update issue metadata:")
+        lines.append("  - Labels: `pending-approval` → `status:executed` (and any other labels from the plan)")
+        if proposed_actions_struct.get("assignees"):
+            lines.append("  - Assignees may be added as specified in the plan.")
+        lines.append("- Note: `status:executed` means metadata updates only; it does not grant real-world access.")
+    else:
+        lines.append(f"**Status:** 🟢 Triaged ({risk_level})")
+        lines.append("")
+        lines.append("#### Auto-execution")
+        lines.append("- No approval required. The bot will apply issue metadata immediately (e.g. label `status:triaged` → `status:executed`).")
+    lines.append("")
+
+    # Recommended steps (up to 4)
+    lines.append("### Recommended steps")
+    lines.append("")
+    steps_rendered: List[str] = []
+    intermediate = answer_data.get("intermediate") or {}
+    summary_steps = intermediate.get("summary_steps") or []
+    if summary_steps:
+        for i, s in enumerate(summary_steps[:4]):
+            if not isinstance(s, dict):
+                continue
+            step_text = (s.get("step") or "").strip()
+            if not step_text:
+                continue
+            rationale = (s.get("rationale") or "").strip()[:120]
+            source_ids = [x for x in (s.get("source_ids") or []) if x in valid_sids]
+            cite = f" ({', '.join(sorted(source_ids))})" if source_ids else ""
+            step_display = step_text[:200] + ("…" if len(step_text) > 200 else "")
+            if rationale:
+                steps_rendered.append(f"{len(steps_rendered) + 1}. {step_display} — {rationale}{cite}")
+            else:
+                steps_rendered.append(f"{len(steps_rendered) + 1}. {step_display}{cite}")
+    else:
+        answer_text = (answer_data.get("answer") or "")
+        bullet_re = re.compile(r"^\s*[-*]\s+(.+)", re.MULTILINE)
+        bullets = bullet_re.findall(answer_text)
+        first_sid = next((sid for sid in sorted(valid_sids) if sid), None)
+        for i, bline in enumerate(bullets[:4]):
+            step_text = bline.strip()
+            if not step_text or len(step_text) > 300:
+                continue
+            cite = f" ({first_sid})" if first_sid else ""
+            steps_rendered.append(f"{len(steps_rendered) + 1}. {step_text}{cite}")
+    for line in steps_rendered:
+        lines.append(line)
+    if not steps_rendered:
+        lines.append("(No steps extracted.)")
+    lines.append("")
+
+    # Details (collapsed)
+    def _sources_map_line(sid: str, m: Dict) -> str:
+        tier = m.get("tier") or ""
+        doc_anchor = (m.get("doc_name") or "") + (m.get("anchor") or "")
+        prefix = f"{tier}:" if tier else ""
+        return f"{sid} -> {prefix}{doc_anchor} ({m.get('heading', '')})"
+
+    sources_map_lines = [_sources_map_line(sid, m) for sid, m in sorted(source_map_plan.items())]
+    sources_map_block = "### Sources map\n\n" + "\n".join(sources_map_lines) + "\n\n" if sources_map_lines else ""
+    details_content = (
+        sources_map_block
+        + "### Intermediate (evidence summary)\n\n```json\n"
+        + json.dumps(intermediate, indent=2)
+        + "\n```\n\n### Intermediate meta\n\n```json\n"
+        + json.dumps(answer_data.get("intermediate_meta", {}), indent=2)
+        + "\n```\n\n### Proposed actions (struct)\n\n```json\n"
+        + json.dumps(proposed_actions_struct, indent=2)
+        + "\n```\n\n### Proposal meta\n\n```json\n"
+        + json.dumps(proposal_meta, indent=2)
+        + "\n```\n\n### Proposal (LLM)\n\n```json\n"
+        + json.dumps(proposal if proposal else {}, indent=2)
+        + "\n```\n"
+    )
+    lines.append("<details><summary>Details (evidence + struct)</summary>")
+    lines.append("")
+    lines.append(details_content)
+    lines.append("</details>")
+    return "\n".join(lines)
 
 
 def _find_latest_proposed_plan_and_approve(
@@ -493,6 +706,40 @@ def _pick_best_line(text: str) -> str:
             return clean_prefix(ln)
 
     return ""
+
+
+def _pick_second_line(text: str, exclude: str) -> str:
+    """
+    Pick a second usable line from a section, different from exclude (e.g. the first best line).
+    Used to build a second evidence bullet from the same source when only one source exists.
+    """
+    if not (text or "").strip():
+        return ""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+
+    def is_noise(ln: str) -> bool:
+        if re.match(r"^\-\s*\[\s*[xX ]\s*\]\s*", ln):
+            return True
+        if ln.lower().startswith(("use this runbook when", "purpose:", "objective:", "risk level:", "action type:")):
+            return True
+        return False
+
+    def clean_prefix(ln: str) -> str:
+        ln = re.sub(r"^(\-|\*|\+)\s+", "", ln)
+        ln = re.sub(r"^\d+\.\s+", "", ln)
+        return ln.strip()
+
+    exclude_clean = (exclude or "").strip()
+    for ln in lines:
+        if is_noise(ln):
+            continue
+        cand = clean_prefix(ln)
+        if cand and cand != exclude_clean and len(cand) > 10:
+            return cand
+    return ""
+
 
 def _extract_rationale(text: str) -> str:
     """Derive a short rationale from evidence text without introducing new facts. Max 120 chars."""
@@ -604,8 +851,30 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
             best = best[:160].rstrip() + "..."
         evidence_bullets.append({"text": best, "source_id": src["source_id"]})
 
+    # When only one source exists, ensure at least 2 bullets with same source_id (no N/A).
+    if len(sources) >= 1 and len(evidence_bullets) < 2:
+        valid_sid = sources[0]["source_id"]
+        first_text = evidence_bullets[0]["text"] if evidence_bullets else ""
+        second_text = _pick_second_line(sources[0].get("content", ""), first_text)
+        if not second_text:
+            second_text = first_text
+        if len(second_text) > 160:
+            second_text = second_text[:160].rstrip() + "..."
+        evidence_bullets.append({"text": second_text, "source_id": valid_sid})
+
     while len(evidence_bullets) < 2:
-        evidence_bullets.append({"text": "Review the retrieved runbook sections and follow the documented steps.", "source_id": "N/A"})
+        if sources:
+            # Never use "N/A" when sources exist; pad with first source (S1).
+            valid_sid = sources[0]["source_id"]
+            first_text = evidence_bullets[0]["text"] if evidence_bullets else ""
+            second_text = _pick_second_line(sources[0].get("content", ""), first_text) if sources[0].get("content") else ""
+            if not second_text:
+                second_text = first_text or "Review the retrieved runbook sections and follow the documented steps."
+            if len(second_text) > 160:
+                second_text = second_text[:160].rstrip() + "..."
+            evidence_bullets.append({"text": second_text, "source_id": valid_sid})
+        else:
+            evidence_bullets.append({"text": "Review the retrieved runbook sections and follow the documented steps.", "source_id": "N/A"})
 
     # summary_steps: group by leading verb, dedupe; step + rationale (<=120) from evidence; source_ids from contributors
     groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -1005,7 +1274,7 @@ def build_proposal(
 
 def merge_and_guard_proposed_struct(
     base_struct: Dict[str, Any],
-    triage: Dict[str, str],
+    triage: Dict[str, Any],
     mode: str,
     proposal: Optional[Dict[str, Any]] = None,
     issue_text_normalized: str = "",
@@ -1019,11 +1288,15 @@ def merge_and_guard_proposed_struct(
     """
     out = dict(base_struct or {})
 
-    # Deterministic labels override (enterprise safe) — always compute
-    cat = triage.get("category", "Other")
+    # Deterministic labels override (enterprise safe) — always compute; multi-label cat: from triage["categories"]
+    categories = triage.get("categories") or [triage.get("category", "Other")]
+    categories = [c for c in categories if (c or "").strip()]
+    if not categories:
+        categories = ["Other"]
     prio = triage.get("priority", "Low")
     status = "status:pending-approval" if out.get("needs_approval") else "status:triaged"
-    out["labels_to_add"] = [f"cat:{cat}", f"prio:{prio}", status]
+    cat_labels = [f"cat:{c}" for c in categories]
+    out["labels_to_add"] = cat_labels + [f"prio:{prio}", status]
 
     # LLM-proposed comment summary: only use if validation passes (no invented entities/facts)
     if proposal and isinstance(proposal, dict):
@@ -1446,28 +1719,24 @@ def _rejection_comment_message(execution_result: str) -> str:
 def _apply_approved_actions(
     repo: str, issue_number: int, struct_for_execute: Dict, github_bot_module: Any
 ) -> List[str]:
-    """Apply labels and assignees from approved struct; post Executed comment.
+    """Apply status label and assignees from approved struct; post Executed comment.
+    On execution: removes existing status:* and adds ONLY status:executed (no cat/prio re-apply).
     Returns executed_actions list. Idempotent: skips if status:executed already set.
     """
     current_labels = github_bot_module.get_issue_labels(repo, issue_number) or []
     if "status:executed" in current_labels:
         return []
 
-    base_labels = [
-        lb for lb in (struct_for_execute.get("labels_to_add") or [])
-        if not str(lb).startswith("status:")
-    ]
-    labels = base_labels + ["status:executed"]
+    labels = ["status:executed"]
     assignees = list(struct_for_execute.get("assignees") or [])
 
     executed: List[str] = []
     labels_added: List[str] = []
     assignees_added: List[str] = []
 
-    if labels:
-        github_bot_module.add_labels(repo, issue_number, labels, remove_prefixes=["status:"])
-        executed.append("add_labels")
-        labels_added = list(labels)
+    github_bot_module.add_labels(repo, issue_number, labels, remove_prefixes=["status:"])
+    executed.append("add_labels")
+    labels_added = list(labels)
 
     if assignees:
         github_bot_module.add_assignees(repo, issue_number, assignees)
@@ -1499,6 +1768,26 @@ def _apply_approved_actions(
 
     github_bot_module.post_comment(repo, issue_number, body)
     return executed
+
+
+def _get_comment_login(comment: Dict) -> str:
+    """
+    Extract GitHub username from a comment dict. Tries common API shapes:
+    comment["user"]["login"], comment["login"], comment["author"]["login"],
+    comment["sender"]["login"], comment["actor"]["login"].
+    Returns empty string if not found (caller should treat as approver_not_in_directory when used for approval).
+    """
+    if not comment or not isinstance(comment, dict):
+        return ""
+    login = (
+        (comment.get("user") or {}).get("login")
+        or comment.get("login")
+        or (comment.get("author") or {}).get("login")
+        or (comment.get("sender") or {}).get("login")
+        or (comment.get("actor") or {}).get("login")
+    )
+    return (login or "").strip() if isinstance(login, str) else ""
+
 
 def _run_execute_stage(
     args: Any,
@@ -1580,11 +1869,7 @@ def _run_execute_stage(
         execution_result = "no_approval_found"
 
         if approve_comment:
-            approval_actor_login = (
-                approve_comment.get("login")
-                or (approve_comment.get("user") or {}).get("login")
-                or ""
-            )
+            approval_actor_login = _get_comment_login(approve_comment) or ""
             login_lower = approval_actor_login.lower()
             approver_info = by_github_username.get(login_lower)
             if approver_info:
@@ -1647,6 +1932,7 @@ def _write_audit_and_maybe_github(
     issue_text_source: str,
     issue_text_raw: str,
     issue_text_normalized: str,
+    requester_login: Optional[str] = None,
 ) -> None:
     import time as _time
     debug_retrieved = output["debug"]["retrieved"]
@@ -1687,35 +1973,20 @@ def _write_audit_and_maybe_github(
         try:
             if getattr(args, "github_stage", "propose") == "propose":
                 plan_title = _plan_title(proposed_actions_struct.get("needs_approval", False))
-                short_plan = (
-                    "## " + plan_title + "\n\n"
-                    + (proposed_actions_struct.get("comment_summary", "").strip() + "\n\n" if proposed_actions_struct.get("comment_summary") else "")
-                    + answer_data["answer"]
+                requester = requester_login or getattr(args, "user_id", None) or "Unknown"
+                requester_role = output["debug"].get("role", "Unknown")
+                plan_body = _render_github_plan_comment(
+                    plan_title=plan_title,
+                    requester_login=requester,
+                    requester_role=requester_role,
+                    issue_text_normalized=issue_text_normalized,
+                    proposed_actions_struct=proposed_actions_struct,
+                    answer_data=answer_data,
+                    retrieved=retrieved,
+                    proposal=proposal,
+                    proposal_meta=proposal_meta,
+                    llm_propose=bool(args.llm_propose),
                 )
-                _, source_map_plan = build_source_catalog(retrieved)
-                def _sources_map_line(sid: str, m: Dict) -> str:
-                    tier = m.get("tier") or ""
-                    doc_anchor = (m.get("doc_name") or "") + (m.get("anchor") or "")
-                    prefix = f"{tier}:" if tier else ""
-                    return f"{sid} -> {prefix}{doc_anchor} ({m.get('heading', '')})"
-
-                sources_map_lines = [_sources_map_line(sid, m) for sid, m in sorted(source_map_plan.items())]
-                sources_map_block = "### Sources map\n\n" + "\n".join(sources_map_lines) + "\n\n" if sources_map_lines else ""
-                details_content = (
-                    sources_map_block
-                    + "### Intermediate (evidence summary)\n\n```json\n"
-                    + json.dumps(answer_data.get("intermediate", {}), indent=2)
-                    + "\n```\n\n### Intermediate meta\n\n```json\n"
-                    + json.dumps(answer_data.get("intermediate_meta", {}), indent=2)
-                    + "\n```\n\n### Proposed actions (struct)\n\n```json\n"
-                    + json.dumps(proposed_actions_struct, indent=2)
-                    + "\n```\n\n### Proposal meta\n\n```json\n"
-                    + json.dumps(proposal_meta if args.llm_propose else {}, indent=2)
-                    + "\n```\n\n### Proposal (LLM)\n\n```json\n"
-                    + json.dumps(proposal if args.llm_propose else {}, indent=2)
-                    + "\n```\n"
-                )
-                plan_body = short_plan + "\n\n<details><summary>Details (evidence + struct)</summary>" + details_content + "\n</details>\n"
                 github_bot.post_comment(args.repo, args.issue_number, plan_body)
                 labels = list(proposed_actions_struct.get("labels_to_add") or [])
                 if labels:
@@ -1811,6 +2082,7 @@ def main():
             args, output, answer_data, triage_data, proposed_actions_struct, proposal, proposal_meta,
             retrieved, retriever_debug, by_github_username, repo_root, audit_path, _start_audit,
             issue_text_source, issue_text_raw, issue_text,
+            requester_login=issue_author_login,
         )
 
     print(json.dumps(output, indent=2))
