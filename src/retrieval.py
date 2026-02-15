@@ -198,6 +198,36 @@ def _section_troubleshoot_bias(section: Dict) -> float:
         out += _BIAS_NEGATIVE
     return out
 
+
+def heading_preference_delta(heading: str) -> float:
+    """
+    Rerank bias from heading: prefer Step/Troubleshooting/Common Issues; demote Purpose/Summary/Scope.
+    Applied to final_score after keyword/vector/hybrid score, before top_k slice.
+    """
+    if not heading or not isinstance(heading, str):
+        return 0.0
+    h = heading.lower()
+    if any(p in h for p in ("step", "troubleshooting", "common issues", "issue:")):
+        return 0.12
+    if any(p in h for p in ("purpose", "summary", "scope", "owner", "review", "related")):
+        return -0.18
+    return 0.0
+
+
+def heading_bias(heading: str) -> float:
+    """
+    Heading-based bias for retrieval reranking. Applied after final_score; result is clamped to >= 0.
+    """
+    if not heading or not isinstance(heading, str):
+        return 0.0
+    h = heading.lower()
+    if any(p in h for p in ("step", "troubleshooting", "common issues", "issue:", "resolution", "diagnostics", "escalation")):
+        return 0.12
+    if any(p in h for p in ("purpose", "scope", "summary", "owner", "review", "related")):
+        return -0.18
+    return 0.0
+
+
 # in the top_k retrieved, then rerank top candidate use keyword score. used in the hybrid retriever vector rank retrieved + keyword rerank
 def keyword_rerank_candidates(issue_text: str, candidates: List[Dict]) -> List[Dict]:
     """Add keyword_score to each candidate using text_utils (vector_score/score already set)."""
@@ -236,6 +266,8 @@ def retrieve(
         "hybrid_alpha": hybrid_alpha,
         "troubleshoot_bias": troubleshoot_bias,
         "troubleshoot_intent_detected": troubleshoot_intent if troubleshoot_bias else None,
+        "heading_bias_applied": True,
+        "heading_bias_enabled": True,
     }
 
 # use tk overlap score to retrieve top_k sections
@@ -249,6 +281,10 @@ def retrieve(
         if troubleshoot_bias and troubleshoot_intent:
             for s in scored:
                 s["final_score"] = s["final_score"] + _section_troubleshoot_bias(s)
+        for s in scored:
+            delta = heading_bias(s.get("heading", ""))
+            s["final_score"] = max(0.0, s["final_score"] + delta)
+            s["heading_bias"] = delta
         scored.sort(key=lambda x: x["final_score"], reverse=True)
         top = scored[:top_k]
         if all(s["final_score"] == 0 for s in top) and len(scored) > top_k:
@@ -272,8 +308,13 @@ def retrieve(
     if not candidates:
         return [], debug_info
 
-    # vector: use vector score to retrieve top_k sections
+    # vector: use vector score + heading bias, then sort and take top_k
     if retriever_type == "vector":
+        for c in candidates:
+            delta = heading_bias(c.get("heading", ""))
+            c["final_score"] = max(0.0, c["vector_score"] + delta)
+            c["heading_bias"] = delta
+        candidates.sort(key=lambda x: x["final_score"], reverse=True)
         top = candidates[:top_k]
         return [
             {
@@ -282,9 +323,10 @@ def retrieve(
                 "heading": c["heading"],
                 "content": c["content"],
                 "anchor": c.get("anchor", ""),
-                "score": c["vector_score"],
+                "score": c["final_score"],
                 "vector_score": c["vector_score"],
-                "final_score": c["vector_score"],
+                "final_score": c["final_score"],
+                "heading_bias": c.get("heading_bias", 0.0),
             }
             for c in top
         ], debug_info
@@ -301,6 +343,10 @@ def retrieve(
     if troubleshoot_bias and troubleshoot_intent:
         for c in candidates:
             c["final_score"] = c["final_score"] + _section_troubleshoot_bias(c)
+    for c in candidates:
+        delta = heading_bias(c.get("heading", ""))
+        c["final_score"] = max(0.0, c["final_score"] + delta)
+        c["heading_bias"] = delta
     candidates.sort(key=lambda x: x["final_score"], reverse=True)
     top = candidates[:top_k]
     return [
@@ -315,6 +361,7 @@ def retrieve(
             "keyword_norm": c.get("keyword_norm"),
             "vector_score": c.get("vector_score"),
             "final_score": c["final_score"],
+            "heading_bias": c.get("heading_bias", 0.0),
         }
         for c in top
     ], debug_info

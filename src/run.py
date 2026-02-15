@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Retrieval confidence smoothing (single source of truth for confidence_from_max_score)
-CONF_K = 8.0
+CONF_K = 0.3
 
 # Role → allowed permission tiers mapping
 ROLE_TIER_MAP = {
@@ -408,8 +408,9 @@ def _extract_request_summary(issue_text_normalized: str, fallback: str) -> Dict[
     """
     Best-effort parse of issue body (e.g. GitHub form with ### Access request details).
     Returns dict with: request (short one-liner <=160 chars), and optionally reason, duration.
-    Omit reason/duration if not found; use fallback for request when parsing fails.
-    Header "Access request details" is matched case-insensitively with optional colon and flexible whitespace.
+    When "### Access request details" exists, parses key-value lines (Resource path/name, Access level needed,
+    Business justification, Duration) to build Request and Reason. Otherwise falls back to heuristic scan.
+    Requester and Duration behavior unchanged; header matched case-insensitively.
     """
     out: Dict[str, str] = {}
     text = (issue_text_normalized or "").strip()
@@ -426,14 +427,84 @@ def _extract_request_summary(issue_text_normalized: str, fallback: str) -> Dict[
     if match:
         after = text[match.end() :]
         lines = after.splitlines()[:25]
-        scan = "\n".join(lines)
+        scan_section = "\n".join(lines)
 
-    # duration: e.g. "3 days", "1 week", "2 months"
+        # Parse only recognized Key: Value lines in this section (do not use Resource type or others)
+        recognized_keys = ("resource path/name", "access level needed", "business justification", "duration")
+        kv: Dict[str, str] = {}
+        for line in scan_section.splitlines():
+            line_stripped = line.strip()
+            if ":" in line_stripped:
+                key, _, value = line_stripped.partition(":")
+                key_clean = key.strip().lower()
+                value_clean = value.strip()
+                if key_clean in recognized_keys and value_clean:
+                    kv[key_clean] = value_clean
+
+        resource_path = kv.get("resource path/name", "")
+        access_level_raw = kv.get("access level needed", "").strip()
+        access_level = access_level_raw.capitalize() if access_level_raw else ""
+        business_justification = (kv.get("business justification") or "").strip()
+
+        # Extract drive and folder from Resource path/name; prefer quoted values
+        drive, folder = "", ""
+        if resource_path:
+            # Shared Drive "X" and folder "Y" (or similar)
+            drive_m = re.search(r"shared\s+drive\s*[\"']([^\"']+)[\"']", resource_path, re.I)
+            if drive_m:
+                drive = drive_m.group(1).strip()
+            folder_m = re.search(r"folder\s*[\"']([^\"']+)[\"']", resource_path, re.I)
+            if folder_m:
+                folder = folder_m.group(1).strip()
+            if not drive and not folder:
+                # Fallback: first two quoted strings as drive, folder
+                quoted = re.findall(r"[\"']([^\"']+)[\"']", resource_path)
+                if quoted:
+                    drive = quoted[0].strip()
+                if len(quoted) > 1:
+                    folder = quoted[1].strip()
+
+        # Build Request from drive, folder, access (exact formats; no other line becomes Request)
+        if drive or folder:
+            if access_level and drive and folder:
+                request_one = f"{access_level} access to `{folder}` in shared drive `{drive}`"
+            elif access_level and drive:
+                request_one = f"{access_level} access to shared drive `{drive}`"
+            elif drive and folder:
+                request_one = f"Access to `{folder}` in shared drive `{drive}`"
+            elif drive:
+                request_one = f"Access to shared drive `{drive}`"
+            else:
+                request_one = f"Access to `{folder}`" if folder else fallback[:160]
+        else:
+            request_one = fallback[:160]
+
+        out["request"] = request_one[:160] + ("..." if len(request_one) > 160 else "")
+
+        # Reason: Business justification only (truncate 120); append (urgent) if Urgency is High/Critical
+        if business_justification:
+            reason = business_justification[:120].rstrip()
+            urgency_m = re.search(r"###\s*Urgency\s*:?\s*\n", text, re.IGNORECASE)
+            if urgency_m:
+                urgency_block = text[urgency_m.end() : urgency_m.end() + 300]
+                if re.search(r"\b(high|critical)\b", urgency_block, re.I):
+                    reason = reason + " (urgent)" if len(reason) + 9 <= 120 else reason[:111].rstrip() + " (urgent)"
+            out["reason"] = reason
+
+        # Duration: unchanged behavior (regex from section text)
+        dur_match = re.search(r"\b(\d+)\s*(day|days|week|weeks|month|months)\b", scan_section, re.I)
+        if dur_match:
+            out["duration"] = f"{dur_match.group(1)} {dur_match.group(2).lower()}"
+
+        return out
+    else:
+        scan = text
+
+    # Fallback: no Access request details section — original request/reason/duration heuristics
     dur_match = re.search(r"\b(\d+)\s*(day|days|week|weeks|month|months)\b", scan, re.I)
     if dur_match:
         out["duration"] = f"{dur_match.group(1)} {dur_match.group(2).lower()}"
 
-    # reason: only accept line if it contains one of these (avoids false positives from "for")
     reason_keywords = ("reason", "because", "business justification", "client", "presentation", "deadline")
     for line in scan.splitlines():
         line_stripped = line.strip()
@@ -442,7 +513,6 @@ def _extract_request_summary(issue_text_normalized: str, fallback: str) -> Dict[
             out["reason"] = line_stripped[:200]
             break
 
-    # request: folder/drive/resource terms
     request_terms = ("shared drive", "drive", "folder", "sharepoint", "onedrive", "google drive", "access to", "permission")
     request_line = ""
     for line in scan.splitlines():
@@ -479,6 +549,33 @@ def _render_github_plan_comment(
     _, source_map_plan = build_source_catalog(retrieved)
     valid_sids = set(source_map_plan.keys())
 
+    def _select_policy_source_id(source_map: Dict[str, Dict[str, str]]) -> Optional[str]:
+        """Best source_id for approval policy: prefer headings with approval/safety/human-in-loop etc.; else first sorted."""
+        policy_phrases = ("approval", "safety", "human-in-loop", "stop and escalate", "classification", "permission tier")
+        for sid in sorted(source_map.keys()):
+            heading = ((source_map[sid] or {}).get("heading") or "").lower()
+            if any(p in heading for p in policy_phrases):
+                return sid
+        return next(iter(sorted(source_map.keys())), None) if source_map else None
+
+    def _extract_approval_snippet(content: str, max_len: int = 140) -> str:
+        """One short line from content mentioning approval/restricted/escalate; empty if none."""
+        keywords = ("approval", "restricted", "escalate")
+        for line in (content or "").splitlines():
+            line = line.strip()
+            if not line or len(line) < 10:
+                continue
+            if any(kw in line.lower() for kw in keywords):
+                return line[:max_len].rstrip() + ("..." if len(line) > max_len else "")
+        return ""
+
+    # source_id -> content for policy snippet (retrieved order matches S1, S2, ...)
+    content_by_sid: Dict[str, str] = {}
+    for i, r in enumerate(retrieved):
+        sid = f"S{i + 1}"
+        if sid in source_map_plan:
+            content_by_sid[sid] = r.get("content", "")
+
     summary = _extract_request_summary(
         issue_text_normalized,
         fallback=(answer_data.get("answer") or "")[:160].strip() or "Request summary",
@@ -511,10 +608,13 @@ def _render_github_plan_comment(
     if needs_approval:
         lines.append(f"**Status:** 🟡 Pending {approval_role} approval ({risk_level})")
         lines.append("")
-        first_sid = next((sid for sid in sorted(valid_sids) if sid), None)
-        why = "This request was triaged and requires approval before the bot updates issue metadata."
-        if first_sid and retrieved:
-            why = f"This request was triaged and requires approval before the bot updates issue metadata ({first_sid})."
+        policy_sid = _select_policy_source_id(source_map_plan) if source_map_plan else None
+        snippet = _extract_approval_snippet(content_by_sid.get(policy_sid or "", ""), 140) if policy_sid else ""
+        why = "This is an access change (L2) and requires IT Admin approval before the bot applies issue metadata updates."
+        if snippet:
+            why = why + " " + snippet
+        if policy_sid:
+            why = why + f" ({policy_sid})"
         lines.append(f"**Why:** {why}")
         lines.append("")
         lines.append("#### How to approve")
@@ -655,6 +755,86 @@ def build_source_catalog(context_sections: List[Dict]) -> Tuple[List[Dict[str, A
         source_map[source_id] = {"doc_name": doc_name, "anchor": anchor, "heading": heading, "tier": tier}
 
     return sources, source_map
+
+
+def extract_key_lines_for_llm(section_text: str, max_lines: int = 12) -> List[str]:
+    """
+    Extract actionable key lines from a section for LLM intermediate (verbatim evidence).
+    Prefers numbered steps, Resolution/Expected result/Verification/If unresolved/Stop and escalate.
+    Drops scaffold noise (checkboxes, Use this runbook when, Purpose/Summary/Scope-only headings).
+    """
+    lines = [ln.strip() for ln in (section_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+
+    def _strip_md_emphasis(s: str) -> str:
+        """Strip markdown bold (**text**) and italic (*text*) so we can compare plain labels."""
+        t = re.sub(r"\*\*([^*]*)\*\*", r"\1", (s or "").strip())
+        t = re.sub(r"\*([^*]*)\*", r"\1", t).strip()
+        return t
+
+    # Label/section prefixes to treat as noise (template scaffolding, not actionable content)
+    _NOISE_STARTS = (
+        "objective:", "risk level:", "action type:", "expected result:", "verification",
+        "preconditions", "scope", "owner & review", "related knowledge", "policies / docs",
+        "tools & dashboards", "kb articles",
+    )
+    # Standalone section headers (no actionable content); match after stripping markdown
+    _NOISE_STANDALONE = (
+        "summary (tl;dr)", "purpose", "scope", "steps", "troubleshooting", "escalation",
+    )
+
+    def is_scaffold_noise(ln: str) -> bool:
+        # Checkbox template lines
+        if re.match(r"^\-\s*\[\s*[xX ]\s*\]\s*", ln):
+            return True
+        # Use this runbook when / Do NOT use
+        lower = ln.lower()
+        if lower.startswith(("use this runbook when", "do not use", "do not use this runbook")):
+            return True
+        # Bare markdown headings (# only or very short)
+        if re.match(r"^#+\s*$", ln) or (ln.startswith("#") and len(ln.strip("#").strip()) < 3):
+            return True
+        # Strip **bold** so we can detect label-only lines like "**Objective:**"
+        plain = _strip_md_emphasis(ln)
+        plain_lower = plain.lower()
+        # Lines that start with template labels (case-insensitive)
+        if any(plain_lower.startswith(p) for p in _NOISE_STARTS):
+            return True
+        # Standalone header lines with no actionable content
+        if plain_lower.strip() in _NOISE_STANDALONE:
+            return True
+        return False
+
+    action_phrases = (
+        "resolution:", "if unresolved",
+        "stop and escalate", "expected outcome",
+    )
+    preferred: List[str] = []
+    rest: List[str] = []
+    for ln in lines:
+        if is_scaffold_noise(ln):
+            continue
+        if re.match(r"^\d+\.\s+", ln):
+            preferred.append(ln)
+            continue
+        lower = ln.lower()
+        if any(p in lower for p in action_phrases):
+            preferred.append(ln)
+            continue
+        if not ln.startswith("#"):
+            rest.append(ln)
+    seen: Set[str] = set()
+    out: List[str] = []
+    for ln in preferred + rest:
+        if ln in seen:
+            continue
+        seen.add(ln)
+        out.append(ln)
+        if len(out) >= max_lines:
+            break
+    return out
+
 
 def _pick_best_line(text: str) -> str:
     """
@@ -841,10 +1021,12 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
 
     sources, _ = build_source_catalog(context_sections)
 
-    # evidence_bullets: best lines from top sources (source-grounded, no merging)
+    # evidence_bullets: from actionable key_lines per source (same as LLM input); fallback to full content pick
     evidence_bullets: List[Dict[str, str]] = []
     for src in sources[:8]:
-        best = _pick_best_line(src.get("content", ""))
+        key_lines = extract_key_lines_for_llm(src.get("content", ""), max_lines=12)
+        content_for_pick = "\n".join(key_lines) if key_lines else src.get("content", "")
+        best = _pick_best_line(content_for_pick)
         if not best:
             best = f'{src["doc_name"]} — {src["heading"]}'
         if len(best) > 160:
@@ -855,7 +1037,9 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
     if len(sources) >= 1 and len(evidence_bullets) < 2:
         valid_sid = sources[0]["source_id"]
         first_text = evidence_bullets[0]["text"] if evidence_bullets else ""
-        second_text = _pick_second_line(sources[0].get("content", ""), first_text)
+        key_lines_0 = extract_key_lines_for_llm(sources[0].get("content", ""), max_lines=12)
+        content_second = "\n".join(key_lines_0) if key_lines_0 else sources[0].get("content", "")
+        second_text = _pick_second_line(content_second, first_text)
         if not second_text:
             second_text = first_text
         if len(second_text) > 160:
@@ -867,7 +1051,9 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
             # Never use "N/A" when sources exist; pad with first source (S1).
             valid_sid = sources[0]["source_id"]
             first_text = evidence_bullets[0]["text"] if evidence_bullets else ""
-            second_text = _pick_second_line(sources[0].get("content", ""), first_text) if sources[0].get("content") else ""
+            key_lines_0 = extract_key_lines_for_llm(sources[0].get("content", ""), max_lines=12)
+            content_second = "\n".join(key_lines_0) if key_lines_0 else sources[0].get("content", "")
+            second_text = _pick_second_line(content_second, first_text) if content_second else ""
             if not second_text:
                 second_text = first_text or "Review the retrieved runbook sections and follow the documented steps."
             if len(second_text) > 160:
@@ -928,9 +1114,23 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
     }
 
 # V2 intermediate schema: summary_steps + evidence_bullets (citations from evidence_bullets only)
-def _validate_intermediate_v2(obj: Any, source_map: Dict[str, Dict[str, str]]) -> Tuple[bool, str]:
+def _validate_intermediate_v2(
+    obj: Any,
+    source_map: Dict[str, Dict[str, str]],
+    key_lines_by_source_id: Optional[Dict[str, Set[str]]] = None,
+) -> Tuple[bool, str]:
     if not isinstance(obj, dict):
         return False, "not_a_dict"
+
+    # Helper: meaningful tokens (len >= 4, not in stoplist) for grounding check
+    _STOPLIST = {"this", "that", "with", "from", "into", "then", "your", "what", "when", "after", "before", "only", "must", "should", "could", "would"}
+
+    def _meaningful_tokens(text: str) -> Set[str]:
+        words = re.findall(r"\b[a-zA-Z0-9]+", (text or ""))
+        return {w.lower() for w in words if len(w) >= 4 and w.lower() not in _STOPLIST}
+
+    def _overlap_at_least_two(step_text: str, evidence_text: str) -> bool:
+        return len(_meaningful_tokens(step_text) & _meaningful_tokens(evidence_text)) >= 2
 
     for k in ["summary_steps", "evidence_bullets", "clarifying_question", "confidence_level", "confidence_reason"]:
         if k not in obj:
@@ -944,9 +1144,9 @@ def _validate_intermediate_v2(obj: Any, source_map: Dict[str, Dict[str, str]]) -
     for b in eb:
         if not isinstance(b, dict):
             return False, "evidence_bullet_not_object"
-        text = b.get("text")
+        text = (b.get("text") or "").strip()
         sid = (b.get("source_id") or "").strip()
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(b.get("text"), str) or not text:
             return False, "evidence_bullet_text_invalid"
         if not sid:
             return False, "evidence_bullet_source_id_invalid"
@@ -955,6 +1155,20 @@ def _validate_intermediate_v2(obj: Any, source_map: Dict[str, Dict[str, str]]) -
                 return False, "evidence_bullet_n/a_when_sources"
         elif sid not in source_map:
             return False, "evidence_bullet_source_id_not_in_sources"
+        # When key_lines provided and sources exist, evidence must be verbatim (exact match to a key_line for that source)
+        if key_lines_by_source_id and has_sources and sid != "N/A":
+            allowed = key_lines_by_source_id.get(sid) or set()
+            if allowed and text not in allowed:
+                return False, "invalid_intermediate:non_verbatim_evidence"
+
+    # Build source_id -> evidence texts for grounding check
+    evidence_texts_by_sid: Dict[str, List[str]] = {}
+    for b in eb:
+        sid = (b.get("source_id") or "").strip()
+        if sid and sid != "N/A":
+            t = (b.get("text") or "").strip()
+            if t:
+                evidence_texts_by_sid.setdefault(sid, []).append(t)
 
     # summary_steps: 2-5 items; each non-empty step, rationale; source_ids may be empty but must be subset of valid ids if present
     ss = obj.get("summary_steps")
@@ -983,6 +1197,11 @@ def _validate_intermediate_v2(obj: Any, source_map: Dict[str, Dict[str, str]]) -
             step_lower = step.lower()
             if not any(step_lower.startswith(v) for v in step_verb_starts):
                 return False, "summary_step_unattributed_nonverb"
+        # Require step to share >= 2 meaningful tokens with at least one cited evidence bullet
+        if has_sources and sids:
+            cited = [ev for sid in sids for ev in evidence_texts_by_sid.get(sid, [])]
+            if not cited or not any(_overlap_at_least_two(step, ev) for ev in cited):
+                return False, "summary_step_not_grounded_in_evidence"
 
     cq = obj.get("clarifying_question")
     if not isinstance(cq, str):
@@ -1000,32 +1219,44 @@ def _validate_intermediate_v2(obj: Any, source_map: Dict[str, Dict[str, str]]) -
 
     return True, ""
 
-# transfer context section as source, limit the content to 700 characters, output llm based only on source
-def _call_openai_intermediate(api_key: str, model: str, issue_text: str, context_sections: List[Dict]) -> Dict[str, Any]:
+# Provide only extracted key_lines per source (no full content); LLM must output verbatim quotes from key_lines.
+def _call_openai_intermediate(
+    api_key: str, model: str, issue_text: str, context_sections: List[Dict]
+) -> Tuple[Dict[str, Any], Dict[str, Set[str]]]:
+    """
+    Call OpenAI to build intermediate (v2). Returns (intermediate_obj, key_lines_by_source_id).
+    key_lines_by_source_id is used by _validate_intermediate_v2 to enforce verbatim evidence.
+    """
     sources, _ = build_source_catalog(context_sections)
-
-    compact_sources = []
+    key_lines_by_source_id: Dict[str, Set[str]] = {}
+    compact_sources: List[Dict[str, Any]] = []
     for s in sources:
-        content = s["content"]
-        if len(content) > 700:
-            content = content[:700].rstrip() + "..."
+        key_lines = extract_key_lines_for_llm(s.get("content", ""), max_lines=12)
+        key_lines_by_source_id[s["source_id"]] = set(ln.strip() for ln in key_lines if ln.strip())
         compact_sources.append({
             "source_id": s["source_id"],
             "doc_name": s["doc_name"],
             "anchor": s["anchor"],
             "heading": s["heading"],
-            "content": content,
+            "key_lines": key_lines,
         })
 
     system_msg = (
         "You are an internal IT helpdesk pipeline component.\n"
         "Return STRICT JSON only (no markdown, no extra text).\n"
-        "Use ONLY the provided sources. Do not add any new facts.\n"
+        "Use ONLY the provided key_lines per source. Do not add any new facts.\n\n"
+        "HARD RULES:\n"
+        "- evidence_bullets MUST be verbatim quotes copied exactly from the provided key_lines. No paraphrase, no summarization.\n"
+        "- Each evidence bullet must contain a concrete action or factual statement; avoid abstract statements like \"User requests access…\".\n"
+        "- Prefer sources whose heading contains \"Step\", \"Troubleshooting\", \"Common Issues\". Use \"Purpose/Summary/Scope\" only if no actionable key_lines exist.\n"
+        "- summary_steps must be concrete actions (verb + object). Each step must cite at least one source_id when sources exist.\n"
+        "- summary_steps may be shorter than the quoted evidence, but must not introduce new facts.\n"
+        "- Do NOT edit evidence quotes; copy them exactly.\n\n"
         "Output schema (v2):\n"
         "evidence_bullets: array of 2-8 objects, each { \"text\": string, \"source_id\": string }. "
-        "source_id MUST be one of the provided source_id values (e.g. S1, S2). One bullet per source quote/fact; do not merge.\n"
+        "text MUST be an exact copy of one of that source's key_lines. source_id MUST be one of the provided source_id values (e.g. S1, S2). One bullet per quote; do not merge.\n"
         "summary_steps: array of 2-5 objects, each { \"step\": string (short imperative), \"rationale\": string (<=120 chars), \"source_ids\": string[] }. "
-        "source_ids MUST be a list; it MAY be empty only if the step truly cannot be attributed, but prefer including at least one valid source_id when possible. Each id must be from provided sources. You may merge/dedupe across sources.\n"
+        "source_ids MUST be a non-empty list when sources exist; each id must be from provided sources.\n"
         "clarifying_question: empty string OR one question (max 240 chars).\n"
         "confidence_level: High | Medium | Low.\n"
         "confidence_reason: short string.\n"
@@ -1033,7 +1264,7 @@ def _call_openai_intermediate(api_key: str, model: str, issue_text: str, context
 
     user_msg = (
         f"User request:\n{issue_text}\n\n"
-        f"Sources (JSON):\n{json.dumps(compact_sources, ensure_ascii=False)}\n\n"
+        f"Sources (each has key_lines only; quote from these verbatim):\n{json.dumps(compact_sources, ensure_ascii=False)}\n\n"
         "Return JSON with keys: summary_steps, evidence_bullets, clarifying_question, confidence_level, confidence_reason."
     )
 
@@ -1049,11 +1280,13 @@ def _call_openai_intermediate(api_key: str, model: str, issue_text: str, context
     )
 
     try:
-        return json.loads(raw)
+        obj = json.loads(raw)
+        return obj, key_lines_by_source_id
     except json.JSONDecodeError:
         m = re.search(r"\{[\s\S]*\}", raw)
         if m:
-            return json.loads(m.group(0))
+            obj = json.loads(m.group(0))
+            return obj, key_lines_by_source_id
         raise
 
 # 1. det for default, 2. if use_llm=false or openai fail, fall back to det 3. if use_llm, call LLM then _validate_intermediate_v2; if old format (bullets) or invalid, fall back to det
@@ -1081,12 +1314,12 @@ def build_intermediate(
     _, source_map = build_source_catalog(context_sections)
 
     try:
-        obj = _call_openai_intermediate(api_key, model, issue_text, context_sections)
+        obj, key_lines_by_source_id = _call_openai_intermediate(api_key, model, issue_text, context_sections)
         # Reject old format (bullets) so we always use v2
         if isinstance(obj, dict) and "bullets" in obj and "evidence_bullets" not in obj:
             det.pop("_retrieval_confidence_num", None)
             return det, {"used_llm": False, "fallback_reason": "invalid_intermediate:old_format_bullets"}
-        ok, reason = _validate_intermediate_v2(obj, source_map)
+        ok, reason = _validate_intermediate_v2(obj, source_map, key_lines_by_source_id=key_lines_by_source_id)
         if not ok:
             det.pop("_retrieval_confidence_num", None)
             return det, {"used_llm": False, "fallback_reason": f"invalid_intermediate:{reason}"}
@@ -1664,6 +1897,10 @@ def _build_output_json(
             entry["keyword_norm"] = s["keyword_norm"]
         if "vector_score" in s:
             entry["vector_score"] = s["vector_score"]
+        if "heading_bias" in s:
+            entry["heading_bias"] = s["heading_bias"]
+        if "boilerplate_penalty" in s:
+            entry["boilerplate_penalty"] = s["boilerplate_penalty"]
         debug_retrieved.append(entry)
     return {
         "answer": answer_data["answer"],
@@ -1699,6 +1936,7 @@ def _build_output_json(
             "hybrid_alpha": retriever_debug.get("hybrid_alpha"),
             "troubleshoot_bias": retriever_debug.get("troubleshoot_bias"),
             "troubleshoot_intent_detected": retriever_debug.get("troubleshoot_intent_detected"),
+            **({"heading_bias_enabled": retriever_debug["heading_bias_enabled"]} if "heading_bias_enabled" in retriever_debug else {}),
         },
     }
 
@@ -2010,7 +2248,8 @@ def main():
     parser = argparse.ArgumentParser(description="MVP Retrieval + Citations + ACL Pipeline")
     parser.add_argument("--user_id", default=None, help="User ID from directory.csv (required in CLI mode; optional in GitHub mode: resolved from issue author via directory)")
     parser.add_argument("--issue", help="Issue/question text (optional in --mode github; will read from GitHub issue if omitted)")
-    parser.add_argument("--top_k", type=int, default=3, help="Number of sections to retrieve (default: 3)")
+    # top_k=5 improves chance to retrieve actionable Step/Troubleshooting sections after applying heading bias
+    parser.add_argument("--top_k", type=int, default=5, help="Number of sections to retrieve (default: 5)")
     parser.add_argument("--mode", choices=["cli", "github"], default="cli", help="Output channel: cli prints JSON to stdout; github posts to GitHub (default: cli)")
     parser.add_argument("--llm_intermediate", action="store_true", help="Use OpenAI to build intermediate JSON (bullets + optional clarifying question). Default off.")
     parser.add_argument("--llm_propose", action="store_true", help="Use OpenAI to propose a plan/summary for GitHub comment (proposal only). Default off.")
