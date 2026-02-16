@@ -14,7 +14,7 @@ from src.run import validate_comment_summary, normalize_issue_text, triage_issue
 
 
 class TestValidateCommentSummary(unittest.TestCase):
-    """Proposal comment_summary must not introduce user IDs, quoted names, durations, or entities not in issue."""
+    """Proposal comment_summary must not introduce user IDs, quoted names (including backticks), durations, or entities not in issue."""
 
     def test_rejects_user_id_not_in_issue(self) -> None:
         """When proposal includes 'u001' but issue_text_normalized does NOT, validation rejects."""
@@ -53,6 +53,21 @@ class TestValidateCommentSummary(unittest.TestCase):
         ok, reason = validate_comment_summary(proposal, issue)
         self.assertFalse(ok)
         self.assertIn("quoted", reason)
+
+    def test_rejects_backtick_entity_not_in_issue(self) -> None:
+        """Proposal must not introduce new entity only via backticks (e.g. folder/drive names in GitHub)."""
+        issue = "Need access to a shared folder."
+        proposal = "Proposed: Grant access to `Nonexistent_Folder`."
+        ok, reason = validate_comment_summary(proposal, issue)
+        self.assertFalse(ok)
+        self.assertIn("quoted", reason)
+
+    def test_allows_backtick_entity_when_in_issue(self) -> None:
+        """When issue contains the entity, proposal may wrap it in backticks (e.g. Q1_Client_Deck)."""
+        issue = "Need access to Q1_Client_Deck for the presentation."
+        proposal = "Proposed: Grant access to `Q1_Client_Deck`."
+        ok, reason = validate_comment_summary(proposal, issue)
+        self.assertTrue(ok, reason)
 
     def test_rejects_duration_not_in_issue(self) -> None:
         """Proposal must not introduce duration (e.g. 30 days) not in issue."""

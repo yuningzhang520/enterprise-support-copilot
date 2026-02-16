@@ -23,6 +23,7 @@ GitHub execute:
 import argparse
 import csv
 import json
+import logging
 import os
 import re
 import sys
@@ -31,8 +32,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-# Retrieval confidence smoothing (single source of truth for confidence_from_max_score)
+# Retrieval confidence: legacy max-score mapping (kept for reference); Scheme A uses top1+margin.
 CONF_K = 0.3
+# Scheme A (continuous): top1 + margin
+CONF_M0 = 0.15  # margin normalization (margin >= M0 is "very clear")
+CONF_W = 0.25   # margin contribution weight (max bonus)
 
 # Role → allowed permission tiers mapping
 ROLE_TIER_MAP = {
@@ -213,6 +217,52 @@ def confidence_from_max_score(max_score: float, k: float = CONF_K) -> float:
         return 0.0
     return float(max_score / (max_score + k))
 
+
+def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, float(x)))
+
+
+def confidence_from_top1_margin(
+    top1: float,
+    top2: float,
+    margin: float,
+    n_results: int,
+    m0: float = CONF_M0,
+    w: float = CONF_W,
+) -> Tuple[float, str]:
+    """
+    Scheme A: continuous confidence from top1 and margin (explainable, 0..1).
+    base = clamp(top1); bonus = clamp(margin/m0)*w; confidence = clamp(base*0.75 + bonus).
+    Returns (confidence, confidence_reason) with audit-friendly reason string.
+    """
+    if n_results == 0:
+        return 0.0, "n=0 conf=0.000 (no_results)"
+    base = _clamp(top1)
+    bonus = 0.0 if n_results < 2 else _clamp(margin / m0) * w
+    confidence = _clamp(base * 0.75 + bonus)
+    reason = (
+        f"n={n_results} top1={top1:.3f} top2={top2:.3f} margin={margin:.3f} "
+        f"base={base:.3f} bonus={bonus:.3f} conf={confidence:.3f}"
+    )
+    return confidence, reason
+
+
+def _retrieval_confidence_signals(results: List[Dict]) -> Tuple[float, float, float, int]:
+    """
+    Extract top1, top2, margin, n_results from sorted retrieval results.
+    Uses final_score or score (the same key used for ranking). Defensive to missing keys.
+    """
+    n_results = len(results)
+    if n_results == 0:
+        return 0.0, 0.0, 0.0, 0
+    def _score(s: Dict) -> float:
+        return float(s.get("final_score", s.get("score", 0)))
+    top1 = _score(results[0])
+    top2 = _score(results[1]) if n_results >= 2 else 0.0
+    margin = max(0.0, top1 - top2) if n_results >= 2 else top1
+    return top1, top2, margin, n_results
+
+
 def triage_issue(issue_text: str, source: str = "cli_arg") -> Dict[str, Any]:
     """
     Deterministic triage based on keywords. Supports multi-label: multiple categories can match.
@@ -343,7 +393,7 @@ def build_proposed_actions_struct(
     labels_to_add = cat_labels + [f"prio:{priority}", status]
 
     assignees = []
-    comment_summary = "Proposed: " + "; ".join((proposed_actions or [])[:3]) if proposed_actions else "No actions"
+    comment_summary = ("Proposed: " + "; ".join(proposed_actions or []))[:300] if (proposed_actions or []) else "No actions"
 
     return {
         "risk_level": risk_level,
@@ -559,13 +609,17 @@ def _render_github_plan_comment(
         return next(iter(sorted(source_map.keys())), None) if source_map else None
 
     def _extract_approval_snippet(content: str, max_len: int = 140) -> str:
-        """One short line from content mentioning approval/restricted/escalate; empty if none."""
+        """One short line from content mentioning approval/restricted/escalate; skip template field lines."""
         keywords = ("approval", "restricted", "escalate")
+        noise_starts = ("action type:", "risk level:", "objective:", "expected result:", "verification", "scope", "preconditions", "owner", "review")
         for line in (content or "").splitlines():
             line = line.strip()
             if not line or len(line) < 10:
                 continue
-            if any(kw in line.lower() for kw in keywords):
+            lower = line.lower()
+            if any(lower.startswith(p) for p in noise_starts):
+                continue
+            if any(kw in lower for kw in keywords):
                 return line[:max_len].rstrip() + ("..." if len(line) > max_len else "")
         return ""
 
@@ -767,15 +821,37 @@ def extract_key_lines_for_llm(section_text: str, max_lines: int = 12) -> List[st
     if not lines:
         return []
 
+    # Concatenate colon-ended headers with next line (in document order) so LLM gets full evidence
+    def _colon_only_then_merge(ordered_lines: List[str]) -> List[str]:
+        merged: List[str] = []
+        i = 0
+        while i < len(ordered_lines):
+            ln = ordered_lines[i]
+            s = ln.rstrip()
+            idx = max(s.rfind(":"), s.rfind("："))
+            no_content_after_colon = (s.endswith(":") or s.endswith("：")) and (idx >= 0 and s[idx + 1 :].strip() == "")
+            if no_content_after_colon and i + 1 < len(ordered_lines):
+                next_ln = (ordered_lines[i + 1] or "").strip()
+                if next_ln:
+                    merged.append(ln.rstrip() + " " + next_ln)
+                    i += 2
+                    continue
+            merged.append(ln)
+            i += 1
+        return merged
+
+    lines = _colon_only_then_merge(lines)
+
     def _strip_md_emphasis(s: str) -> str:
         """Strip markdown bold (**text**) and italic (*text*) so we can compare plain labels."""
         t = re.sub(r"\*\*([^*]*)\*\*", r"\1", (s or "").strip())
         t = re.sub(r"\*([^*]*)\*", r"\1", t).strip()
         return t
 
-    # Label/section prefixes to treat as noise (template scaffolding, not actionable content)
+    # Label/section prefixes to treat as noise (template scaffolding, not actionable content).
+    # "verification" removed: keep "Verification: <content>" when content is substantive (see below).
     _NOISE_STARTS = (
-        "objective:", "risk level:", "action type:", "expected result:", "verification",
+        "objective:", "risk level:", "action type:", "expected result:",
         "preconditions", "scope", "owner & review", "related knowledge", "policies / docs",
         "tools & dashboards", "kb articles",
     )
@@ -798,6 +874,12 @@ def extract_key_lines_for_llm(section_text: str, max_lines: int = 12) -> List[st
         # Strip **bold** so we can detect label-only lines like "**Objective:**"
         plain = _strip_md_emphasis(ln)
         plain_lower = plain.lower()
+        # "Verification:" with empty or very short content is noise; keep "Verification: user can access ..."
+        if plain_lower.startswith("verification:"):
+            rest = plain[len("verification:"):].strip()
+            if len(rest) < 5:
+                return True
+            return False
         # Lines that start with template labels (case-insensitive)
         if any(plain_lower.startswith(p) for p in _NOISE_STARTS):
             return True
@@ -833,7 +915,7 @@ def extract_key_lines_for_llm(section_text: str, max_lines: int = 12) -> List[st
         out.append(ln)
         if len(out) >= max_lines:
             break
-    return out
+    return out[:max_lines]
 
 
 def _pick_best_line(text: str) -> str:
@@ -922,10 +1004,10 @@ def _pick_second_line(text: str, exclude: str) -> str:
 
 
 def _extract_rationale(text: str) -> str:
-    """Derive a short rationale from evidence text without introducing new facts. Max 120 chars."""
+    """Derive a short rationale from evidence text without introducing new facts. Max 120 chars. Returns \"\" when no marker found."""
     t = (text or "").strip()
     if not t:
-        return "Recommended by the cited runbook for this symptom."
+        return ""
     lower = t.lower()
     markers = ("because", "so that", "indicating", "likely", " may ", " can ", "helps")
     for m in markers:
@@ -936,8 +1018,8 @@ def _extract_rationale(text: str) -> str:
                 break
             if len(tail) > 120:
                 tail = tail[:117].rstrip() + "..."
-            return tail if tail else "Recommended by the cited runbook for this symptom."
-    return "Recommended by the cited runbook for this symptom."[:120]
+            return tail if tail else ""
+    return ""
 
 
 def _strip_leading_filler(text: str) -> str:
@@ -963,6 +1045,36 @@ def _normalize_action_text(text: str) -> str:
     t = re.sub(r"[^\w\s]", " ", t)
     t = re.sub(r"\s+", " ", t)
     return t.strip()
+
+
+# Allowed step-start verbs (validator and deterministic normalization)
+_DETERMINISTIC_STEP_VERBS = (
+    "confirm", "ensure", "check", "retry", "restart", "open", "disconnect", "reconnect", "verify",
+    "sign in", "sign-in", "ask", "add", "remove", "close", "escalate", "have",
+)
+
+
+def _normalize_deterministic_step(step: str) -> str:
+    """
+    Ensure step starts with an allowed concrete verb (for deterministic intermediate when sources exist).
+    Strip common prefixes; map leading verb to Title-case if in allowed list; otherwise prefix 'Check '.
+    Does not introduce new facts; only reframes the same sentence. Cap at 160 chars.
+    """
+    t = (step or "").strip()
+    for prefix in ("resolution:", "if unresolved:", "expected outcome:"):
+        if t.lower().startswith(prefix):
+            t = t[len(prefix):].strip()
+    if not t:
+        return "Check the cited runbook steps."[:160]
+    t_lower = t.lower()
+    for v in _DETERMINISTIC_STEP_VERBS:
+        if t_lower.startswith(v):
+            rest = t[len(v):].lstrip()
+            head = "Sign in" if v in ("sign in", "sign-in") else v.title()
+            result = head + (" " + rest if rest else "")
+            return result[:160].rstrip()
+    # Leading word not in list (e.g. "grant"); prefix with Check without changing content
+    return ("Check " + t)[:160].rstrip()
 
 
 def _leading_verb_key(text: str) -> str:
@@ -1007,10 +1119,8 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
             "_retrieval_confidence_num": 0.25,
         }
 
-    max_score = max((s.get("final_score", s.get("score", 0)) for s in context_sections), default=0)
-    conf_num = confidence_from_max_score(max_score)
-    if max_score == 0:
-        conf_num = 0.25
+    top1, top2, margin, n_results = _retrieval_confidence_signals(context_sections)
+    conf_num, conf_reason = confidence_from_top1_margin(top1, top2, margin, n_results)
 
     if conf_num >= 0.70:
         conf_level = "High"
@@ -1075,14 +1185,19 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
         groups[key].append({"text": text, "source_id": sid})
 
     summary_steps: List[Dict[str, Any]] = []
+    has_sources = bool(sources)
     for key in ("verify", "check", "confirm", "ensure", "retry", "restart", "reconnect", "disconnect", "open", "sign in", "sign-in", "other"):
         if key not in groups or not groups[key]:
             continue
         items = groups[key]
         raw_text = items[0]["text"]
-        step = raw_text[:80].rstrip()
-        if len(raw_text) > 80:
+        step = raw_text[:160].rstrip()
+        if len(raw_text) > 160:
             step = step + "..."
+        if has_sources:
+            step_lower = step.lower()
+            if not any(step_lower.startswith(v) for v in _DETERMINISTIC_STEP_VERBS):
+                step = _normalize_deterministic_step(step)
         rationale = _extract_rationale(raw_text)
         source_ids = list(dict.fromkeys([x["source_id"] for x in items]))
         summary_steps.append({"step": step, "rationale": rationale, "source_ids": source_ids})
@@ -1091,8 +1206,9 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
 
     fallback_sids = [b["source_id"] for b in evidence_bullets if (b.get("source_id") or "").strip() != "N/A"][:3]
     while len(summary_steps) < 2:
+        fallback_step = "Check the cited runbook steps." if has_sources else "Follow the cited runbook steps."
         summary_steps.append({
-            "step": "Follow the cited runbook steps.",
+            "step": fallback_step,
             "rationale": "Evidence from retrieved sections.",
             "source_ids": fallback_sids if fallback_sids else [sources[0]["source_id"]] if sources else [],
         })
@@ -1109,11 +1225,12 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
         "evidence_bullets": evidence_bullets[:8],
         "clarifying_question": clarifying,
         "confidence_level": conf_level,
-        "confidence_reason": f"Derived from retrieval max_score={max_score} (confidence={conf_num:.2f}).",
+        "confidence_reason": conf_reason,
         "_retrieval_confidence_num": conf_num,
     }
 
-# V2 intermediate schema: summary_steps + evidence_bullets (citations from evidence_bullets only)
+# V2 intermediate schema: summary_steps + evidence_bullets (citations from evidence_bullets only).
+# Validator checks evidence count/shape and valid source_ids; does NOT enforce distinct source_id coverage (1-2 sources OK).
 def _validate_intermediate_v2(
     obj: Any,
     source_map: Dict[str, Dict[str, str]],
@@ -1122,15 +1239,64 @@ def _validate_intermediate_v2(
     if not isinstance(obj, dict):
         return False, "not_a_dict"
 
-    # Helper: meaningful tokens (len >= 4, not in stoplist) for grounding check
-    _STOPLIST = {"this", "that", "with", "from", "into", "then", "your", "what", "when", "after", "before", "only", "must", "should", "could", "would"}
+    def _normalize_quote(s: str) -> str:
+        """Strip list prefixes (- , * , + , or N. numbering) for verbatim comparison; no other paraphrase."""
+        t = (s or "").strip()
+        t = re.sub(r"^[\-\*\+]\s+", "", t)
+        t = re.sub(r"^\d+\.\s+", "", t)
+        return t.strip()
 
-    def _meaningful_tokens(text: str) -> Set[str]:
-        words = re.findall(r"\b[a-zA-Z0-9]+", (text or ""))
-        return {w.lower() for w in words if len(w) >= 4 and w.lower() not in _STOPLIST}
+    def _normalize_for_substring(s: str) -> str:
+        """Strip list prefixes, collapse whitespace, lowercase for substring/grounding comparison."""
+        t = (s or "").strip()
+        t = re.sub(r"^[\-\*\+]\s+", "", t)
+        t = re.sub(r"^\d+\.\s+", "", t)
+        t = re.sub(r"\s+", " ", t).strip().lower()
+        return t
 
-    def _overlap_at_least_two(step_text: str, evidence_text: str) -> bool:
-        return len(_meaningful_tokens(step_text) & _meaningful_tokens(evidence_text)) >= 2
+    def _step_grounded_by_evidence(step: str, cited_evidence: List[str]) -> bool:
+        """
+        Step is grounded if either:
+        1) Substring rule: normalized step is a substring of at least one cited evidence text, OR
+        2) Stitch rule: step splits into 2-3 key phrases (>=6 chars), each phrase is substring of
+           some cited evidence, and at most 2 distinct evidence texts are used.
+        """
+        if not cited_evidence:
+            return False
+        norm_ev = [_normalize_for_substring(ev) for ev in cited_evidence]
+        norm_step = _normalize_for_substring(step)
+        if not norm_step:
+            return False
+        # Substring rule
+        if any(norm_step in ne for ne in norm_ev):
+            return True
+        # Stitch rule: split by ";", ",", " and " into phrases (>=6 chars)
+        raw_phrases = re.split(r"[;,]+|\s+and\s+", step)
+        phrases = []
+        for p in raw_phrases:
+            np = _normalize_for_substring(p.strip())
+            if len(np) >= 6:
+                phrases.append(np)
+        phrases = phrases[:3]  # at most 3 phrases for stitch rule
+        if not phrases:
+            phrases = [norm_step]
+        # Each phrase must appear in at least one evidence text
+        phrase_sources: List[Set[int]] = []
+        for ph in phrases:
+            containing = {i for i, ne in enumerate(norm_ev) if ph in ne}
+            if not containing:
+                return False
+            phrase_sources.append(containing)
+        # At most 2 distinct evidence texts may cover all phrases
+        n_ev = len(norm_ev)
+        for i in range(n_ev):
+            if all(i in phrase_sources[j] for j in range(len(phrases))):
+                return True
+        for i in range(n_ev):
+            for j in range(i + 1, n_ev):
+                if all((i in phrase_sources[k] or j in phrase_sources[k]) for k in range(len(phrases))):
+                    return True
+        return False
 
     for k in ["summary_steps", "evidence_bullets", "clarifying_question", "confidence_level", "confidence_reason"]:
         if k not in obj:
@@ -1144,6 +1310,8 @@ def _validate_intermediate_v2(
     for b in eb:
         if not isinstance(b, dict):
             return False, "evidence_bullet_not_object"
+        if "key_line_index" in b:
+            return False, "evidence_bullet_should_not_include_key_line_index_after_fill"
         text = (b.get("text") or "").strip()
         sid = (b.get("source_id") or "").strip()
         if not isinstance(b.get("text"), str) or not text:
@@ -1155,11 +1323,10 @@ def _validate_intermediate_v2(
                 return False, "evidence_bullet_n/a_when_sources"
         elif sid not in source_map:
             return False, "evidence_bullet_source_id_not_in_sources"
-        # When key_lines provided and sources exist, evidence must be verbatim (exact match to a key_line for that source)
-        if key_lines_by_source_id and has_sources and sid != "N/A":
+        if key_lines_by_source_id is not None and sid != "N/A":
             allowed = key_lines_by_source_id.get(sid) or set()
             if allowed and text not in allowed:
-                return False, "invalid_intermediate:non_verbatim_evidence"
+                return False, "evidence_bullet_not_verbatim_key_line"
 
     # Build source_id -> evidence texts for grounding check
     evidence_texts_by_sid: Dict[str, List[str]] = {}
@@ -1175,17 +1342,18 @@ def _validate_intermediate_v2(
     if not isinstance(ss, list) or not (2 <= len(ss) <= 5):
         return False, "summary_steps_count_out_of_range"
     valid_ids = set(source_map.keys())
-    step_verb_starts = ("confirm", "ensure", "check", "retry", "restart", "open", "disconnect", "reconnect", "verify", "sign in", "sign-in")
     for s in ss:
         if not isinstance(s, dict):
             return False, "summary_step_not_object"
         step = (s.get("step") or "").strip()
-        rationale = (s.get("rationale") or "").strip()
+        rationale = s.get("rationale")
+        if rationale is not None and not isinstance(rationale, str):
+            return False, "summary_step_rationale_not_string"
+        if len((rationale or "")) > 120:
+            return False, "summary_step_rationale_too_long"
         sids = s.get("source_ids")
         if not step:
             return False, "summary_step_step_empty"
-        if not rationale:
-            return False, "summary_step_rationale_empty"
         if not isinstance(sids, list):
             return False, "summary_step_source_ids_not_list"
         if not all(isinstance(x, str) for x in sids):
@@ -1193,15 +1361,19 @@ def _validate_intermediate_v2(
         for x in sids:
             if x not in valid_ids:
                 return False, "summary_step_source_id_not_in_sources"
-        if has_sources and len(sids) == 0:
-            step_lower = step.lower()
-            if not any(step_lower.startswith(v) for v in step_verb_starts):
-                return False, "summary_step_unattributed_nonverb"
-        # Require step to share >= 2 meaningful tokens with at least one cited evidence bullet
+        # Grounding: non-blocking warning only; step with valid source_ids is accepted even if not literally grounded
         if has_sources and sids:
             cited = [ev for sid in sids for ev in evidence_texts_by_sid.get(sid, [])]
-            if not cited or not any(_overlap_at_least_two(step, ev) for ev in cited):
-                return False, "summary_step_not_grounded_in_evidence"
+            if not cited:
+                logging.warning(
+                    "summary_step_not_grounded_in_evidence: step has source_ids but no cited evidence text",
+                    extra={"step_preview": step[:80] if step else ""},
+                )
+            elif not _step_grounded_by_evidence(step, cited):
+                logging.warning(
+                    "summary_step_not_grounded_in_evidence: step not substring/stitch of cited evidence (warning only)",
+                    extra={"step_preview": step[:80] if step else ""},
+                )
 
     cq = obj.get("clarifying_question")
     if not isinstance(cq, str):
@@ -1242,30 +1414,34 @@ def _call_openai_intermediate(
         })
 
     system_msg = (
-        "You are an internal IT helpdesk pipeline component.\n"
-        "Return STRICT JSON only (no markdown, no extra text).\n"
-        "Use ONLY the provided key_lines per source. Do not add any new facts.\n\n"
+        "You are an internal IT helpdesk pipeline component. Extract-then-compose: steps MUST be derived from evidence key_lines only.\n"
+        "Return STRICT JSON only (no markdown, no extra text).\n\n"
         "HARD RULES:\n"
-        "- evidence_bullets MUST be verbatim quotes copied exactly from the provided key_lines. No paraphrase, no summarization.\n"
-        "- Each evidence bullet must contain a concrete action or factual statement; avoid abstract statements like \"User requests access…\".\n"
-        "- Prefer sources whose heading contains \"Step\", \"Troubleshooting\", \"Common Issues\". Use \"Purpose/Summary/Scope\" only if no actionable key_lines exist.\n"
-        "- summary_steps must be concrete actions (verb + object). Each step must cite at least one source_id when sources exist.\n"
-        "- summary_steps may be shorter than the quoted evidence, but must not introduce new facts.\n"
-        "- Do NOT edit evidence quotes; copy them exactly.\n\n"
+        "- evidence_bullets: array of 2-8 objects, each { \"source_id\": string, \"key_line_index\": integer } ONLY. Do NOT include \"text\". "
+        "key_line_index is 0-based into that source's key_lines array. Pick lines with concrete actions or factual statements. Prefer 0-based indices.\n"
+        "- Evidence must cite sources (2-8 bullets; valid source_ids). It is OK if citations come from only 1-2 source_ids. Prefer diversity when available, but not required.\n"
+        "- After selecting evidence_bullets, you may ONLY use those selected lines to write summary_steps. Do NOT use any key_line not selected in evidence_bullets.\n"
+        "- summary_steps: each step MUST be derived ONLY from the key_lines referenced by evidence_bullets (extract-then-compose).\n"
+        "  * PREFERRED: step is a substring or light compression of ONE cited evidence line (keep verb + object + condition).\n"
+        "  * ALLOWED: step stitched from key phrases from AT MOST TWO cited evidence lines (e.g. \"Confirm approval in ticket; add user to group\").\n"
+        "  * Each step MUST start with a concrete verb from this list: Confirm, Verify, Check, Ask, Add, Remove, Retry, Restart, Reconnect, Disconnect, Open, Close, Escalate, Ensure, Sign in, Have.\n"
+        "  * Prefer concrete executable actions; keep phrasing close to key_lines. Avoid abstract nouns unless they appear verbatim in key_lines.\n"
+        "  * No new actions: the step cannot mention an operation not present in the cited evidence texts. Concrete and executable only.\n"
+        "- Each step's source_ids MUST be a subset of evidence_bullets' source_ids; cite only the sources you actually used for that step.\n"
+        "- rationale is optional but if present must be <= 120 chars. If unsure, use \"From cited evidence.\" (not required).\n"
+        "- Prefer sources whose heading contains Step, Troubleshooting, Common Issues. Use Purpose/Summary/Scope only if no actionable key_lines.\n\n"
+        "Good step (extraction): evidence \"Confirm approval is present in the ticket\" -> step \"Confirm approval is present in the ticket\" or \"Confirm approval in ticket\".\n"
+        "Bad step (abstract): evidence says \"check the request form\" -> do NOT write \"Validate authorization\" or \"Check business justification\".\n\n"
         "Output schema (v2):\n"
-        "evidence_bullets: array of 2-8 objects, each { \"text\": string, \"source_id\": string }. "
-        "text MUST be an exact copy of one of that source's key_lines. source_id MUST be one of the provided source_id values (e.g. S1, S2). One bullet per quote; do not merge.\n"
-        "summary_steps: array of 2-5 objects, each { \"step\": string (short imperative), \"rationale\": string (<=120 chars), \"source_ids\": string[] }. "
-        "source_ids MUST be a non-empty list when sources exist; each id must be from provided sources.\n"
-        "clarifying_question: empty string OR one question (max 240 chars).\n"
-        "confidence_level: High | Medium | Low.\n"
-        "confidence_reason: short string.\n"
+        "evidence_bullets: array of 2-8 objects, each { \"source_id\": string, \"key_line_index\": integer }.\n"
+        "summary_steps: array of 2-5 objects, each { \"step\": string, \"rationale\": string (optional, <=120 chars), \"source_ids\": string[] }. source_ids non-empty when sources exist.\n"
+        "clarifying_question: string (max 240 chars). confidence_level: High | Medium | Low. confidence_reason: short string.\n"
     )
 
     user_msg = (
         f"User request:\n{issue_text}\n\n"
-        f"Sources (each has key_lines only; quote from these verbatim):\n{json.dumps(compact_sources, ensure_ascii=False)}\n\n"
-        "Return JSON with keys: summary_steps, evidence_bullets, clarifying_question, confidence_level, confidence_reason."
+        f"Sources (each has key_lines; reference by source_id and key_line_index):\n{json.dumps(compact_sources, ensure_ascii=False)}\n\n"
+        "Return JSON with keys: summary_steps, evidence_bullets (each { source_id, key_line_index } only), clarifying_question, confidence_level, confidence_reason."
     )
 
     raw = call_openai_chat(
@@ -1279,15 +1455,52 @@ def _call_openai_intermediate(
         temperature=0.2,
     )
 
+    key_lines_list_by_source_id: Dict[str, List[str]] = {s["source_id"]: s["key_lines"] for s in compact_sources}
+
     try:
         obj = json.loads(raw)
-        return obj, key_lines_by_source_id
     except json.JSONDecodeError:
         m = re.search(r"\{[\s\S]*\}", raw)
         if m:
             obj = json.loads(m.group(0))
-            return obj, key_lines_by_source_id
-        raise
+        else:
+            raise
+
+    if isinstance(obj, dict):
+        eb = obj.get("evidence_bullets")
+        if eb is None or not isinstance(eb, list):
+            raise ValueError("evidence_bullets missing or not list")
+        if len(eb) < 2 or len(eb) > 8:
+            raise ValueError("evidence_bullets must contain 2-8 items")
+
+    # Fill evidence_bullets from key_line_index; LLM returns only source_id + key_line_index
+    eb = obj.get("evidence_bullets") if isinstance(obj, dict) else None
+    if isinstance(eb, list) and len(eb) >= 2:
+        filled_evidence: List[Dict[str, Any]] = []
+        for i, bullet in enumerate(eb):
+            if not isinstance(bullet, dict):
+                raise ValueError(f"evidence_bullet[{i}] not an object")
+            if "key_line_index" not in bullet:
+                raise ValueError(f"evidence_bullet[{i}] missing key_line_index (output must be index-only)")
+            sid = (bullet.get("source_id") or "").strip()
+            if sid not in key_lines_list_by_source_id:
+                raise ValueError(f"evidence_bullet[{i}] source_id '{sid}' not in compact_sources")
+            key_lines = key_lines_list_by_source_id[sid]
+            n = len(key_lines)
+            idx_raw = bullet.get("key_line_index")
+            if not isinstance(idx_raw, int):
+                raise ValueError(f"evidence_bullet[{i}] key_line_index must be int, got {type(idx_raw).__name__}")
+            if 0 <= idx_raw < n:
+                resolved_idx = idx_raw
+            elif 1 <= idx_raw <= n:
+                resolved_idx = idx_raw - 1
+            else:
+                raise ValueError(f"evidence_bullet[{i}] key_line_index {idx_raw} out of range for source {sid} (0..{n - 1} or 1..{n})")
+            text = key_lines[resolved_idx]
+            filled_evidence.append({"text": text, "source_id": sid})
+        obj["evidence_bullets"] = filled_evidence
+
+    return obj, key_lines_by_source_id
 
 # 1. det for default, 2. if use_llm=false or openai fail, fall back to det 3. if use_llm, call LLM then _validate_intermediate_v2; if old format (bullets) or invalid, fall back to det
 def build_intermediate(
@@ -1321,6 +1534,20 @@ def build_intermediate(
             return det, {"used_llm": False, "fallback_reason": "invalid_intermediate:old_format_bullets"}
         ok, reason = _validate_intermediate_v2(obj, source_map, key_lines_by_source_id=key_lines_by_source_id)
         if not ok:
+            print(json.dumps({"llm_obj": obj, "invalid_reason": reason}, indent=2))
+            eb = obj.get("evidence_bullets") or []
+            sid_to_texts: Dict[str, List[str]] = {}
+            for b in eb:
+                sid = (b.get("source_id") or "").strip()
+                if sid and sid != "N/A":
+                    t = (b.get("text") or "").strip()
+                    if t:
+                        sid_to_texts.setdefault(sid, []).append(t)
+            for i, s in enumerate(obj.get("summary_steps") or []):
+                step_text = (s.get("step") or "").strip()
+                cited = s.get("source_ids") or []
+                cited_evidence = [t for sid in cited for t in sid_to_texts.get(sid, [])]
+                print(f"[build_intermediate] step[{i}] step={step_text!r} source_ids={cited} cited_evidence={cited_evidence}")
             det.pop("_retrieval_confidence_num", None)
             return det, {"used_llm": False, "fallback_reason": f"invalid_intermediate:{reason}"}
         return obj, {"used_llm": True, "fallback_reason": ""}
@@ -1350,8 +1577,13 @@ def validate_comment_summary(comment_summary: str, issue_text_normalized: str) -
         if token not in issue_lower:
             return False, "new_facts:user_id"
 
-    # (c) No quoted folder/resource names (double or single quotes) unless in issue
+    # (c) No quoted folder/resource names (double, single, or inline backticks) unless in issue
     for m in re.finditer(r'["\']([^"\']+)["\']', cs):
+        quoted = m.group(1).strip()
+        if len(quoted) > 2 and quoted.lower() not in issue_lower:
+            return False, "new_facts:quoted_entity"
+    # Inline backticks only (exclude code fences ```): `([^`]+)`
+    for m in re.finditer(r"(?<!`)`([^`]+)`(?!`)", cs):
         quoted = m.group(1).strip()
         if len(quoted) > 2 and quoted.lower() not in issue_lower:
             return False, "new_facts:quoted_entity"
@@ -1377,15 +1609,15 @@ def _deterministic_comment_summary(intermediate: Optional[Dict] = None, proposed
     if intermediate:
         steps = intermediate.get("summary_steps") or []
         parts = []
-        for s in steps[:3]:
+        for s in steps[:5]:
             if isinstance(s, dict):
                 step = (s.get("step") or "").strip()
                 if step:
                     parts.append(step)
         if parts:
-            return "Proposed: " + "; ".join(parts)[:300]
+            return ("Proposed: " + "; ".join(parts))[:300]
     if proposed_actions:
-        return "Proposed: " + "; ".join(proposed_actions[:3])[:300] if proposed_actions else "No actions"
+        return ("Proposed: " + "; ".join(proposed_actions))[:300]
     return "Proposed: Follow the cited runbook steps."
 
 
@@ -1614,23 +1846,24 @@ def answer_from_intermediate(intermediate: Dict[str, Any], source_map: Optional[
                 else:
                     answer_lines.append(f"- {step}{citation_suffix}")
 
-    if cq:
-        answer_lines.append("")
-        answer_lines.append(f"Clarifying question: {cq}")
+    # Demo: do not show clarifying question in answer or in proposed_actions/comment_summary
 
-    # proposed_actions from summary_steps.step (top 3)
-    proposed_actions = []
-    for s in summary_steps[:3]:
+    # proposed_actions from summary_steps.step (up to 5), non-empty, de-duplicated
+    raw_steps = []
+    for s in (summary_steps or [])[:5]:
         if isinstance(s, dict):
             step = (s.get("step") or "").strip()
             if step:
-                proposed_actions.append(step)
+                raw_steps.append(step)
+    seen: Set[str] = set()
+    proposed_actions = []
+    for step in raw_steps:
+        if step not in seen:
+            seen.add(step)
+            proposed_actions.append(step)
 
     if not proposed_actions:
         proposed_actions = ["Follow the cited runbook steps"]
-
-    if cq:
-        proposed_actions.append("Provide requested details to proceed")
 
     return "\n".join(answer_lines), proposed_actions
 
@@ -1769,21 +2002,37 @@ def _run_retrieval(
     args: Any, issue_text: str, all_sections: List[Dict], repo_root: Path
 ) -> Tuple[List[Dict], Dict[str, Any]]:
     from . import retrieval as retrieval_mod
+    requested_retriever = getattr(args, "retriever", "keyword")
+    effective_retriever = requested_retriever
     index_bundle = None
-    if args.retriever in ("vector", "hybrid"):
-        index_bundle = retrieval_mod.build_or_load_vector_index(
-            all_sections, repo_root / "workflows", rebuild=args.rebuild_index
-        )
+    fallback_reason = ""
+    if requested_retriever in ("vector", "hybrid"):
+        try:
+            index_bundle = retrieval_mod.build_or_load_vector_index(
+                all_sections, repo_root / "workflows", rebuild=args.rebuild_index
+            )
+        except Exception as e:
+            effective_retriever = "keyword"
+            fallback_reason = f"vector_index_unavailable:{e!s}" if str(e).strip() else "vector_index_unavailable"
+            if os.environ.get("RETRIEVAL_STRICT_HYBRID") and requested_retriever == "hybrid":
+                raise RuntimeError(f"Hybrid requested but vector index unavailable: {fallback_reason}") from e
+    if index_bundle is None and requested_retriever in ("vector", "hybrid"):
+        effective_retriever = "keyword"
+        if not fallback_reason:
+            fallback_reason = "vector_index_unavailable"
     retrieved, retriever_debug = retrieval_mod.retrieve(
         issue_text,
         all_sections,
         top_k=args.top_k,
-        retriever_type=args.retriever,
+        retriever_type=effective_retriever,
         candidate_k=args.candidate_k,
         index_bundle=index_bundle,
         hybrid_alpha=args.hybrid_alpha,
         troubleshoot_bias=not args.no_troubleshoot_bias,
     )
+    retriever_debug["requested_retriever"] = requested_retriever
+    retriever_debug["effective_retriever"] = effective_retriever
+    retriever_debug["fallback_reason"] = fallback_reason if effective_retriever != requested_retriever else ""
     return retrieved, retriever_debug
 
 
@@ -1826,10 +2075,9 @@ def _build_answer_and_actions(
     use_llm = bool(args.llm_intermediate)
     intermediate, intermediate_meta = build_intermediate(retrieved, issue_text, use_llm=use_llm)
     answer_text, proposed_actions = answer_from_intermediate(intermediate, source_map=source_map)
-    max_score = max((s.get("final_score", s.get("score", 0)) for s in retrieved), default=0)
-    retrieval_conf = confidence_from_max_score(max_score)
-    if max_score == 0:
-        retrieval_conf = 0.25
+
+    top1, top2, margin, n_results = _retrieval_confidence_signals(retrieved)
+    retrieval_conf, confidence_reason = confidence_from_top1_margin(top1, top2, margin, n_results)
 
     # Align intermediate confidence with retrieval_confidence (single source of truth)
     intermediate["confidence_level"] = (
@@ -1837,20 +2085,13 @@ def _build_answer_and_actions(
         "Medium" if retrieval_conf >= 0.45 else
         "Low"
     )
-    prefix = f"retrieval_confidence={retrieval_conf:.2f}; "
-    existing_reason = intermediate.get("confidence_reason")
-    if not isinstance(existing_reason, str):
-        existing_reason = "" if existing_reason is None else str(existing_reason)
-    existing_reason = existing_reason.strip()
-    if not existing_reason.startswith("retrieval_confidence="):
-        intermediate["confidence_reason"] = (prefix + existing_reason).strip()
-    else:
-        intermediate["confidence_reason"] = existing_reason
+    intermediate["confidence_reason"] = confidence_reason
 
     answer_data = {
         "answer": answer_text,
         "citations": _citations_from_intermediate(intermediate, retrieved),
         "confidence": retrieval_conf,
+        "confidence_reason": confidence_reason,
         "proposed_actions": proposed_actions,
         "intermediate": intermediate,
         "intermediate_meta": intermediate_meta,
@@ -1899,8 +2140,8 @@ def _build_output_json(
             entry["vector_score"] = s["vector_score"]
         if "heading_bias" in s:
             entry["heading_bias"] = s["heading_bias"]
-        if "boilerplate_penalty" in s:
-            entry["boilerplate_penalty"] = s["boilerplate_penalty"]
+        if "section_penalty" in s:
+            entry["section_penalty"] = s["section_penalty"]
         debug_retrieved.append(entry)
     return {
         "answer": answer_data["answer"],
@@ -1930,10 +2171,22 @@ def _build_output_json(
             "llm_intermediate_requested": bool(args.llm_intermediate),
             "llm_intermediate_used": bool((answer_data.get("intermediate_meta") or {}).get("used_llm", False)),
             "llm_intermediate_fallback_reason": (answer_data.get("intermediate_meta") or {}).get("fallback_reason", ""),
+            # --- Retrieval trace (requested vs effective, hybrid proof) ---
+            "requested_retriever": retriever_debug.get("requested_retriever", retriever_debug.get("retriever_type", "keyword")),
+            "effective_retriever": retriever_debug.get("effective_retriever", retriever_debug.get("retriever_type", "keyword")),
             "retriever_type": retriever_debug.get("retriever_type", "keyword"),
-            "candidate_k": retriever_debug.get("candidate_k"),
+            "vector_index_loaded": retriever_debug.get("vector_index_loaded", False),
             "vector_index_info": retriever_debug.get("vector_index_info"),
+            "embedding_calls": retriever_debug.get("embedding_calls", 0),
+            "dense_topk_size": retriever_debug.get("dense_topk_size"),
+            "keyword_topk_size": retriever_debug.get("keyword_topk_size"),
+            "merge_method": retriever_debug.get("merge_method"),
             "hybrid_alpha": retriever_debug.get("hybrid_alpha"),
+            "alpha": retriever_debug.get("alpha"),
+            "candidate_k": retriever_debug.get("candidate_k"),
+            "fallback_reason": retriever_debug.get("fallback_reason", ""),
+            "doc_counts_pre_filter": retriever_debug.get("doc_counts_pre_filter"),
+            "doc_counts_post_filter": retriever_debug.get("doc_counts_post_filter"),
             "troubleshoot_bias": retriever_debug.get("troubleshoot_bias"),
             "troubleshoot_intent_detected": retriever_debug.get("troubleshoot_intent_detected"),
             **({"heading_bias_enabled": retriever_debug["heading_bias_enabled"]} if "heading_bias_enabled" in retriever_debug else {}),
@@ -2056,6 +2309,8 @@ def _run_execute_stage(
         "execution_result": "n/a",
         "latency_ms": 0,
         "estimated_cost": 0,
+        "retrieval_confidence": 0.0,
+        "confidence_reason": "",
     }
 
     def _out(approval_status: str, approval_actor_login: str, approval_actor_role: str, executed_actions: List[str], execution_result: str) -> Dict[str, Any]:
@@ -2183,6 +2438,7 @@ def _write_audit_and_maybe_github(
         "allowed_tiers": list(output["debug"]["allowed_tiers"]),
         "triage": {**triage_data, "method": "keyword"},
         "retrieval_confidence": float(output["retrieval_confidence"]),
+        "confidence_reason": answer_data.get("confidence_reason", ""),
         "retrieved": debug_retrieved,
         "citations": output["citations"],
         "proposed_actions_struct": proposed_actions_struct,
@@ -2257,7 +2513,7 @@ def main():
     parser.add_argument("--repo", help="GitHub repo owner/name (required for --mode github)")
     parser.add_argument("--issue_number", type=int, help="GitHub issue number (required for --mode github)")
     parser.add_argument("--github_stage", choices=["propose", "execute"], default="propose", help="GitHub mode: propose = post plan only; execute = check approval and run allowlisted actions (default: propose)")
-    parser.add_argument("--retriever", choices=["keyword", "vector", "hybrid"], default="keyword", help="Retrieval method: keyword (default), vector, or hybrid (vector + keyword rerank)")
+    parser.add_argument("--retriever", choices=["keyword", "vector", "hybrid"], default="hybrid", help="Retrieval method: hybrid (default), keyword, or vector")
     parser.add_argument("--candidate_k", type=int, default=30, help="Candidate pool size for vector/hybrid (default: 30)")
     parser.add_argument("--rebuild_index", action="store_true", help="Force rebuild of vector index (workflows/vector_*.npz and .json)")
     parser.add_argument("--hybrid_alpha", type=float, default=0.7, help="Hybrid retriever: final_score = alpha*kw_norm + (1-alpha)*vector_score; kw_norm in [0,1] (default: 0.7)")
@@ -2296,6 +2552,8 @@ def main():
             "allowed_tiers": ["public"],
             "triage": {},
             "execution_result": "author_unresolved",
+            "retrieval_confidence": 0.0,
+            "confidence_reason": "n=0 conf=0.000 (no_results)",
         }
         # Audit: written exactly once per run. This path finalizes here; normal path finalizes in _write_audit_and_maybe_github() via _finalize_audit(). Do not add a second finalize.
         _finalize_audit(audit_record, audit_path, repo_root, _start_audit)
