@@ -386,14 +386,9 @@ def triage_issue(issue_text: str, source: str = "cli_arg", form_fields: Optional
     explicit_category = _REQUEST_TYPE_TO_CATEGORY.get(explicit_request_type)
 
     if explicit_category:
-        # Start with the explicit category; supplement with keyword scan for secondary labels
+        # Explicit Request Type from form — use it directly, no secondary scan needed.
+        # The form field is required, so this is the authoritative signal.
         categories: List[str] = [explicit_category]
-        for cat in CATEGORY_PRIORITY:
-            if cat == "Other" or cat == explicit_category:
-                continue
-            keywords = CATEGORY_KEYWORDS.get(cat, [])
-            if any(kw in issue_lower for kw in keywords):
-                categories.append(cat)
     else:
         # No explicit type — fall back to keyword scan
         categories = []
