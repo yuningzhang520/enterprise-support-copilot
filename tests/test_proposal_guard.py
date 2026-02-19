@@ -95,7 +95,6 @@ class TestAnswerFromIntermediateStepCitations(unittest.TestCase):
                 {"step": "Verify VPN settings.", "rationale": "Recommended by runbook.", "source_ids": ["S1", "S2"]},
                 {"step": "Restart client.", "rationale": "If still failing.", "source_ids": []},
             ],
-            "clarifying_question": "",
             "confidence_level": "Medium",
             "confidence_reason": "test",
         }
@@ -114,7 +113,6 @@ class TestAnswerFromIntermediateStepCitations(unittest.TestCase):
             "summary_steps": [
                 {"step": "Escalate to IT.", "rationale": "No runbook match.", "source_ids": []},
             ],
-            "clarifying_question": "",
             "confidence_level": "Low",
             "confidence_reason": "test",
         }

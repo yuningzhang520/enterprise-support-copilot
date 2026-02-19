@@ -84,7 +84,6 @@ class TestValidateIntermediateV2EvidenceCoverage(unittest.TestCase):
                 {"text": "Check the application log.", "source_id": "S1"},
                 {"text": "Restart the service if needed.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Relevant runbooks found.",
         }
@@ -104,7 +103,6 @@ class TestValidateIntermediateV2EvidenceCoverage(unittest.TestCase):
                 {"text": "Check the application log.", "source_id": "S1"},
                 {"text": "Restart the service if needed.", "source_id": "S1"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Relevant runbooks found.",
         }
@@ -125,7 +123,6 @@ class TestValidateIntermediateV2EvidenceCoverage(unittest.TestCase):
                 {"text": "Restart the service if needed.", "source_id": "S2"},
                 {"text": "Verify network connectivity.", "source_id": "S3"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Relevant runbooks found.",
         }
@@ -144,7 +141,6 @@ class TestValidateIntermediateV2EvidenceCoverage(unittest.TestCase):
                 {"text": "Check the application log.", "source_id": "S1"},
                 {"text": "Restart the service if needed.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Relevant runbooks found.",
         }
@@ -153,7 +149,7 @@ class TestValidateIntermediateV2EvidenceCoverage(unittest.TestCase):
 
 
 class TestAnswerFromIntermediateProposedActions(unittest.TestCase):
-    """proposed_actions includes up to 5 summary steps; demo: clarifying question not shown or added."""
+    """proposed_actions includes up to 5 summary steps (no clarifying_question)."""
 
     def test_five_steps_yields_five_proposed_actions(self) -> None:
         intermediate = {
@@ -165,7 +161,6 @@ class TestAnswerFromIntermediateProposedActions(unittest.TestCase):
                 {"step": "Verify access and document", "rationale": "r5", "source_ids": ["S5"]},
             ],
             "evidence_bullets": [],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "",
         }
@@ -197,7 +192,6 @@ class TestAnswerFromIntermediateProposedActions(unittest.TestCase):
         intermediate = {
             "summary_steps": [],
             "evidence_bullets": [],
-            "clarifying_question": "",
             "confidence_level": "Low",
             "confidence_reason": "",
         }
@@ -212,7 +206,6 @@ class TestAnswerFromIntermediateProposedActions(unittest.TestCase):
                 {"step": "Other step", "rationale": "r3", "source_ids": []},
             ],
             "evidence_bullets": [],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "",
         }
@@ -240,7 +233,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Confirm approval is present in the ticket before proceeding.", "source_id": "S1"},
                 {"text": "Add user to the shared drive group via admin console.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Runbooks found.",
         }
@@ -260,7 +252,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Confirm approval in ticket and check request form.", "source_id": "S1"},
                 {"text": "Add user to group and verify access was granted.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Runbooks found.",
         }
@@ -280,7 +271,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Check the request form for approval signature.", "source_id": "S1"},
                 {"text": "Add user to the shared drive group.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "Medium",
             "confidence_reason": "Runbooks found.",
         }
@@ -300,7 +290,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Update ticket with:", "source_id": "S1"},
                 {"text": "Confirm access with user after propagation.", "source_id": "S1"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Runbooks found.",
         }
@@ -320,7 +309,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Confirm approval is present in the ticket before proceeding.", "source_id": "S1"},
                 {"text": "Add user to the shared drive group via admin console.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Runbooks found.",
         }
@@ -343,7 +331,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Confirm approval in ticket and check request form.", "source_id": "S1"},
                 {"text": "Add user to group and verify access was granted.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Runbooks found.",
         }
@@ -367,7 +354,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Have user sign out and sign back in to refresh permissions.", "source_id": "S1"},
                 {"text": "Verify access was granted in the admin console.", "source_id": "S1"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Runbooks found.",
         }
@@ -389,7 +375,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Coordinate with IT admin for approval and then notify the user.", "source_id": "S1"},
                 {"text": "Ensure the correct group is applied to the shared drive.", "source_id": "S1"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Runbooks found.",
         }
@@ -409,7 +394,6 @@ class TestValidateIntermediateV2Grounding(unittest.TestCase):
                 {"text": "Confirm approval in the ticket before proceeding.", "source_id": "S1"},
                 {"text": "Add user to group via admin console.", "source_id": "S1"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "Runbooks found.",
         }
@@ -437,7 +421,6 @@ class TestValidateIntermediateV2VerbatimEvidence(unittest.TestCase):
                 {"text": "Confirm approval is present in the ticket.", "source_id": "S1"},
                 {"text": "Paraphrased line not in key_lines.", "source_id": "S1"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "",
         }
@@ -461,7 +444,6 @@ class TestValidateIntermediateV2VerbatimEvidence(unittest.TestCase):
                 {"text": "Confirm approval is present in the ticket.", "source_id": "S1"},
                 {"text": "Add user to the shared drive group.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "From key lines.",
         }
@@ -481,7 +463,6 @@ class TestValidateIntermediateV2VerbatimEvidence(unittest.TestCase):
                 {"text": "Confirm approval is present in the ticket.", "source_id": "S1"},
                 {"text": "Add user to group.", "source_id": "S1"},
             ],
-            "clarifying_question": "",
             "confidence_level": "High",
             "confidence_reason": "From key lines.",
         }
@@ -566,7 +547,6 @@ class TestValidateIntermediateV2EmptySources(unittest.TestCase):
                 {"text": "No accessible runbook sections were retrieved.", "source_id": "N/A"},
                 {"text": "Escalate or provide more details.", "source_id": "N/A"},
             ],
-            "clarifying_question": "",
             "confidence_level": "Low",
             "confidence_reason": "No retrieved evidence.",
         }

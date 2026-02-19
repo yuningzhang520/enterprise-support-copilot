@@ -40,37 +40,78 @@ class TestNormalizeHeading(unittest.TestCase):
 
 
 class TestGetSectionPenalty(unittest.TestCase):
-    """get_section_penalty returns (adjustment, heading_category); used by retrieve() for ranking."""
+    """
+    get_section_penalty returns (multiplier, heading_category).
+    Multiplier > 1.0 = amplifier (boost), < 1.0 = dampener, == 1.0 = neutral.
+    Applied as final_score *= multiplier so category amplifies content relevance, not injects score.
+    """
 
     def test_non_actionable(self) -> None:
-        pen, cat = get_section_penalty("Purpose")
+        mul, cat = get_section_penalty("Purpose")
         self.assertEqual(cat, "non_actionable")
-        self.assertLess(pen, 0)
-        self.assertGreaterEqual(pen, -0.25)
-        pen2, cat2 = get_section_penalty("Overview")
+        self.assertLess(mul, 1.0)        # dampener
+        self.assertGreater(mul, 0.7)     # not zeroed out
+        mul2, cat2 = get_section_penalty("Overview")
         self.assertEqual(cat2, "non_actionable")
-        pen3, cat3 = get_section_penalty("Introduction")
+        mul3, cat3 = get_section_penalty("Introduction")
         self.assertEqual(cat3, "non_actionable")
 
+    def test_step_execution(self) -> None:
+        """Step 2+ sections are execution steps: multiplier > 1.5."""
+        mul, cat = get_section_penalty("Step 3: Grant access")
+        self.assertEqual(cat, "step_execution")
+        self.assertGreater(mul, 1.5)
+
+        mul2, cat2 = get_section_penalty("Step 2: Apply permissions")
+        self.assertEqual(cat2, "step_execution")
+        self.assertGreater(mul2, 1.5)
+
+        mul3, cat3 = get_section_penalty("Step 4: Configure and deploy")
+        self.assertEqual(cat3, "step_execution")
+
+        # Step 2 with no specific keywords still gets execution boost (general step-number rule)
+        mul4, cat4 = get_section_penalty("Step 2: Next actions")
+        self.assertEqual(cat4, "step_execution")
+        self.assertGreater(mul4, 1.5)
+
+    def test_step_validation(self) -> None:
+        """Step 1 / intake sections are dampened: multiplier < 1.0."""
+        mul, cat = get_section_penalty("Step 1: Validate request and route")
+        self.assertEqual(cat, "step_validation")
+        self.assertLess(mul, 1.0)        # dampener
+        self.assertGreater(mul, 0.75)    # not zeroed out
+
+        mul2, cat2 = get_section_penalty("Step 1: Identify the resource")
+        self.assertEqual(cat2, "step_validation")
+
+    def test_step_verification(self) -> None:
+        """Verification/closure steps: mild amplifier 1.0 < mul < 1.25."""
+        mul, cat = get_section_penalty("Step 4: Verify access and close ticket")
+        self.assertEqual(cat, "step_verification")
+        self.assertGreater(mul, 1.0)
+        self.assertLess(mul, 1.25)
+
+        mul2, cat2 = get_section_penalty("Step 5: Document and close")
+        self.assertEqual(cat2, "step_verification")
+
     def test_actionable(self) -> None:
-        pen, cat = get_section_penalty("Step 1: Verify")
+        """Generic actionable sections (checklists, troubleshooting): mild amplifier > 1.0."""
+        mul, cat = get_section_penalty("Checklist")
         self.assertEqual(cat, "actionable")
-        self.assertGreater(pen, 0)
-        self.assertLessEqual(pen, 0.15)
-        pen2, cat2 = get_section_penalty("Checklist")
+        self.assertGreater(mul, 1.0)
+
+        mul2, cat2 = get_section_penalty("Troubleshooting")
         self.assertEqual(cat2, "actionable")
-        pen3, cat3 = get_section_penalty("Troubleshooting")
-        self.assertEqual(cat3, "actionable")
 
     def test_summary(self) -> None:
-        pen, cat = get_section_penalty("Summary (TL;DR)")
+        mul, cat = get_section_penalty("Summary (TL;DR)")
         self.assertEqual(cat, "summary")
-        self.assertLess(pen, 0)
+        self.assertLess(mul, 1.0)        # mild dampener
 
     def test_neutral(self) -> None:
-        pen, cat = get_section_penalty("Preconditions")
+        mul, cat = get_section_penalty("Preconditions")
         self.assertEqual(cat, "neutral")
-        self.assertEqual(pen, 0.0)
+        self.assertEqual(mul, 1.0)
 
 
 class TestRetrievalSectionRanking(unittest.TestCase):
@@ -116,9 +157,13 @@ class TestRetrievalSectionRanking(unittest.TestCase):
         self.assertEqual(len(results), 3)
         self.assertIn("heading_category", results[0])
         self.assertIn("section_penalty", results[0])
-        # At least one of top 3 should be actionable (unified heading adjustment favors Step/Checklist)
+        # At least one of top 3 should be actionable/step (unified heading adjustment favors Step/Checklist)
         categories = [r.get("heading_category") for r in results]
-        self.assertIn("actionable", categories, "At least one actionable section should appear in top_k")
+        actionable_categories = {"actionable", "step_execution", "step_validation", "step_verification"}
+        self.assertTrue(
+            any(cat in actionable_categories for cat in categories),
+            "At least one actionable/step section should appear in top_k"
+        )
 
     def test_debug_fields_present(self) -> None:
         query = "How do I grant access to a shared drive?"
@@ -148,7 +193,7 @@ class TestRetrievalSectionRanking(unittest.TestCase):
         self.assertTrue(any(s > 0 for s in scores), "At least one candidate should have final_score > 0 (no mass clamp)")
 
     def test_purpose_ranks_below_actionable_with_same_content(self) -> None:
-        """Unified heading adjustment is applied: Purpose has negative section_penalty, Step/Checklist have positive."""
+        """Multiplier < 1 for Purpose (dampener); >= 1 for Step/Checklist (neutral or amplifier)."""
         results, _ = retrieve(
             "How do I grant access to a shared drive?",
             self._make_sections(),
@@ -158,9 +203,10 @@ class TestRetrievalSectionRanking(unittest.TestCase):
         )
         by_heading = {r.get("heading"): r for r in results}
         if "Purpose" in by_heading:
-            self.assertLess(by_heading["Purpose"].get("section_penalty", 0), 0)
+            self.assertLess(by_heading["Purpose"].get("section_penalty", 1.0), 1.0)
         if "Step 1: Request and approval" in by_heading:
-            self.assertGreaterEqual(by_heading["Step 1: Request and approval"].get("section_penalty", 0), 0)
+            # Step 1 is step_validation (multiplier < 1), but still closer to 1 than non_actionable
+            self.assertGreater(by_heading["Step 1: Request and approval"].get("section_penalty", 1.0), 0.7)
 
 
 class TestTroubleshootIntent(unittest.TestCase):

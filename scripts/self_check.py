@@ -174,7 +174,6 @@ class TestCitationsFromIntermediate(unittest.TestCase):
                 {"text": "Check VPN settings.", "source_id": "S1"},
                 {"text": "Restart client.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "Medium",
             "confidence_reason": "test",
         }
@@ -195,7 +194,6 @@ class TestCitationsFromIntermediate(unittest.TestCase):
                 {"text": "From S1.", "source_id": "S1"},
                 {"text": "From S2.", "source_id": "S2"},
             ],
-            "clarifying_question": "",
             "confidence_level": "Low",
             "confidence_reason": "test",
         }
@@ -221,7 +219,6 @@ class TestValidateIntermediateV2(unittest.TestCase):
                 {"step": "s2", "rationale": "r2", "source_ids": ["S1"]},
             ],
             "evidence_bullets": [{"text": "t1", "source_id": "S1"}, {"text": "t2", "source_id": "S1"}],
-            "clarifying_question": "",
             "confidence_level": "Medium",
             "confidence_reason": "x",
         }
@@ -229,7 +226,8 @@ class TestValidateIntermediateV2(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("step", reason)
 
-    def test_rejects_empty_rationale(self) -> None:
+    def test_allows_empty_rationale(self) -> None:
+        """Empty rationale is allowed (validator checks type/length only)."""
         source_map = {"S1": {"doc_name": "a.md", "anchor": "#a", "heading": "A"}}
         obj = {
             "summary_steps": [
@@ -237,13 +235,11 @@ class TestValidateIntermediateV2(unittest.TestCase):
                 {"step": "s2", "rationale": "r2", "source_ids": ["S1"]},
             ],
             "evidence_bullets": [{"text": "t1", "source_id": "S1"}, {"text": "t2", "source_id": "S1"}],
-            "clarifying_question": "",
             "confidence_level": "Medium",
             "confidence_reason": "x",
         }
         ok, reason = _validate_intermediate_v2(obj, source_map)
-        self.assertFalse(ok)
-        self.assertIn("rationale", reason)
+        self.assertTrue(ok, reason)
 
     def test_allows_empty_source_ids_when_sources_exist(self) -> None:
         """Empty source_ids in summary_steps is allowed when step starts with a known verb."""
@@ -254,7 +250,6 @@ class TestValidateIntermediateV2(unittest.TestCase):
                 {"step": "s2", "rationale": "r2", "source_ids": ["S1"]},
             ],
             "evidence_bullets": [{"text": "t1", "source_id": "S1"}, {"text": "t2", "source_id": "S1"}],
-            "clarifying_question": "",
             "confidence_level": "Medium",
             "confidence_reason": "x",
         }

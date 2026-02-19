@@ -13,18 +13,24 @@ Dev notes:
 
 import hashlib
 import json
+import re
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-# Single heading-based adjustment for retrieval (same scale as vector/keyword_norm ~[0,1] to avoid clamp-to-zero).
-# Categories: actionable (+), summary (-), non_actionable (--), neutral (0). Only ONE adjustment applied per candidate.
+# Heading-based score multipliers. Applied as: final_score = base_score * multiplier.
+# Multiplicative (not additive) so the heading category amplifies or dampens content relevance
+# rather than injecting score independent of how well the section matches the query.
+# A Step 2 in the wrong domain stays low; a Step 2 in the right domain gets boosted proportionally.
 _HEADING_CATEGORY_ADJUSTMENT: Dict[str, float] = {
-    "actionable": 0.12,
-    "summary": -0.08,
-    "non_actionable": -0.20,
-    "neutral": 0.0,
+    "step_execution": 1.80,       # Execution steps — strong amplifier (Step 2+, grant/apply/remediate)
+    "step_verification": 1.15,    # Post-execution verification steps — mild amplifier
+    "actionable": 1.10,           # Generic actionable sections (troubleshooting, checklists)
+    "step_validation": 0.85,      # Intake/triage steps (Step 1) — mild dampener
+    "neutral": 1.0,
+    "summary": 0.92,
+    "non_actionable": 0.80,       # Purpose/overview sections — dampener
 }
 
 # Lazy import to avoid loading model when using keyword-only
@@ -235,7 +241,10 @@ def normalize_heading(heading: str) -> str:
 
 
 def _heading_category(heading: str) -> str:
-    """One of: actionable, summary, non_actionable, neutral. Used for a single heading-based adjustment."""
+    """
+    One of: step_execution, step_validation, step_verification, actionable, summary, non_actionable, neutral.
+    Used for a single heading-based adjustment. Distinguishes between step types to prioritize execution over validation.
+    """
     h = normalize_heading(heading)
     if not h:
         return "neutral"
@@ -243,18 +252,60 @@ def _heading_category(heading: str) -> str:
         return "non_actionable"
     if "summary" in h and ("tl;dr" in h or "tldr" in h or "tl dr" in h):
         return "summary"
-    if any(p in h for p in ("step", "checklist", "procedure", "troubleshooting")):
+    
+    # Check if it's a numbered step section.
+    # General rule: Step 1 is almost always intake/triage (penalise); Step 2+ is execution/remediation (boost).
+    # This works across all runbook types without needing domain-specific keyword lists.
+    if "step" in h:
+        step_num_m = re.search(r"step\s+(\d+)", h)
+        step_num = int(step_num_m.group(1)) if step_num_m else None
+
+        # Step 1 sub-classification: explicit validation/routing keywords → penalise
+        if step_num == 1 or any(kw in h for kw in ("validate", "route", "identify", "intake", "triage", "assess")):
+            if "verify" in h and any(kw in h for kw in ("identity", "requester", "employment", "eligibility")):
+                return "step_validation"
+            if any(kw in h for kw in ("validate", "route", "identify", "intake", "triage", "assess")):
+                return "step_validation"
+            if step_num == 1:
+                return "step_validation"
+
+        # Closure/verification steps (last steps): verify result, close ticket, document
+        if any(kw in h for kw in ("close", "document", "wrap")):
+            return "step_verification"
+        if "verify" in h and any(kw in h for kw in ("access", "ticket", "completion", "result", "confirm")):
+            return "step_verification"
+        if "confirm" in h and any(kw in h for kw in ("access", "result", "ticket")):
+            return "step_verification"
+
+        # Step 2+ with no closure markers → treat as execution (the actual work)
+        if step_num is not None and step_num >= 2:
+            return "step_execution"
+
+        # Fallback for "step" sections without a clear number
+        return "actionable"
+    
+    # Non-step actionable sections
+    if any(p in h for p in ("checklist", "procedure", "troubleshooting")):
         return "actionable"
     return "neutral"
 
 
 def get_section_penalty(heading: str) -> Tuple[float, str]:
     """
-    Return (adjustment, heading_category). Single heading-based adjustment for retrieval; scale ~[-0.25, +0.15].
-    retrieve() applies only this (no separate heading_bias) to avoid stacking and clamp-to-zero.
+    Return (multiplier, heading_category). The multiplier is applied as final_score *= multiplier.
+    Multiplicative so heading category amplifies/dampens content relevance rather than injecting score
+    independently of query match. A barely-relevant Step 2 stays low; a highly-relevant Step 2 gets boosted.
+
+    Multipliers:
+    - step_execution  (Step 2+): ×1.80 — execution/remediation steps, always the primary target
+    - step_verification:         ×1.15 — post-execution checks, useful supporting context
+    - actionable:                ×1.10 — generic actionable sections (troubleshooting, checklists)
+    - step_validation (Step 1):  ×0.85 — intake/triage, usually redundant for the action plan
+    - summary:                   ×0.92 — TL;DR sections, minor dampener
+    - non_actionable:            ×0.80 — purpose/overview/introduction
     """
     cat = _heading_category(heading)
-    return _HEADING_CATEGORY_ADJUSTMENT.get(cat, 0.0), cat
+    return _HEADING_CATEGORY_ADJUSTMENT.get(cat, 1.0), cat
 
 
 # in the top_k retrieved, then rerank top candidate use keyword score. used in the hybrid retriever vector rank retrieved + keyword rerank
@@ -348,9 +399,9 @@ def retrieve(
             for s in scored:
                 s["final_score"] = s["final_score"] + _section_troubleshoot_bias(s)
         for s in scored:
-            adj, cat = get_section_penalty(s.get("heading", ""))
-            s["final_score"] = max(0.0, s["final_score"] + adj)
-            s["section_penalty"] = adj
+            mul, cat = get_section_penalty(s.get("heading", ""))
+            s["final_score"] = s["final_score"] * mul
+            s["section_penalty"] = mul
             s["heading_category"] = cat
         scored.sort(key=lambda x: x["final_score"], reverse=True)
         top = scored[:top_k]
@@ -390,9 +441,9 @@ def retrieve(
     # vector: use vector score + single heading adjustment (section_penalty only)
     if retriever_type == "vector":
         for c in candidates:
-            adj, cat = get_section_penalty(c.get("heading", ""))
-            c["final_score"] = max(0.0, c["vector_score"] + adj)
-            c["section_penalty"] = adj
+            mul, cat = get_section_penalty(c.get("heading", ""))
+            c["final_score"] = c["vector_score"] * mul
+            c["section_penalty"] = mul
             c["heading_category"] = cat
         candidates.sort(key=lambda x: x["final_score"], reverse=True)
         top = candidates[:top_k]
@@ -429,9 +480,9 @@ def retrieve(
         for c in candidates:
             c["final_score"] = c["final_score"] + _section_troubleshoot_bias(c)
     for c in candidates:
-        adj, cat = get_section_penalty(c.get("heading", ""))
-        c["final_score"] = max(0.0, c["final_score"] + adj)
-        c["section_penalty"] = adj
+        mul, cat = get_section_penalty(c.get("heading", ""))
+        c["final_score"] = c["final_score"] * mul
+        c["section_penalty"] = mul
         c["heading_category"] = cat
     candidates.sort(key=lambda x: x["final_score"], reverse=True)
     pre_top = candidates[:top_k]

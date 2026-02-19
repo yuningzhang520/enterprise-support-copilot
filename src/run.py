@@ -37,6 +37,9 @@ CONF_K = 0.3
 # Scheme A (continuous): top1 + margin
 CONF_M0 = 0.15  # margin normalization (margin >= M0 is "very clear")
 CONF_W = 0.25   # margin contribution weight (max bonus)
+# Below this threshold, no closely-matching runbook was found; show escalation notice instead of raw steps.
+# 0.40 is intentionally below the "Medium" floor (0.45) to only fire for truly poor retrieval.
+CONF_ESCALATE_THRESHOLD = 0.40
 
 # Role → allowed permission tiers mapping
 ROLE_TIER_MAP = {
@@ -49,12 +52,54 @@ ROLE_TIER_MAP = {
 CATEGORY_KEYWORDS = {
     "VPN": ["vpn"],
     "MFA": ["mfa", "2fa", "multi-factor"],
-    # Access: include common enterprise phrasing to reduce cat:Other
     "Onboarding": ["onboarding", "new hire"],
-    "Access": ["access", "permission", "grant", "iam", "role", "group", "shared drive", "drive", "folder", "sharepoint", "onedrive", "google drive"],
+    # Access: require explicit access-request phrasing to avoid matching generic usage
+    # e.g. "I need to access internal tools" should NOT match; "request access to shared drive" should.
+    "Access": [
+        "request access", "need access to", "grant access", "grant me access",
+        "permission to", "access request", "access denied", "access revoked",
+        "iam", "role", "group membership", "shared drive", "sharepoint", "onedrive", "google drive",
+    ],
 }
-# Priority order for primary category and labels: Access > MFA > VPN > Onboarding > Other
-CATEGORY_PRIORITY = ["Access", "MFA", "VPN", "Onboarding", "Other"]
+# Priority order for primary category: VPN/MFA are specific issues that should not be overridden by broad Access match.
+# Access ranks below VPN and MFA so a VPN auth failure is not misclassified as an access request.
+CATEGORY_PRIORITY = ["MFA", "VPN", "Access", "Onboarding", "Other"]
+
+# Single source of truth for triage policy per category.
+# To add a new category: (1) add keywords to CATEGORY_KEYWORDS, (2) add it to CATEGORY_PRIORITY, (3) add its policy here.
+# risk_level: "L1" = auto-execute (no approval), "L2" = requires approval.
+TRIAGE_POLICY: Dict[str, Dict[str, Any]] = {
+    "Access": {
+        "risk_level": "L2",
+        "needs_approval": True,
+        "approval_role": "IT Admin",
+        "why": "Access changes require IT Admin approval before the bot applies issue metadata updates.",
+    },
+    "MFA": {
+        "risk_level": "L1",
+        "needs_approval": False,
+        "approval_role": "N/A",
+        "why": "MFA and password reset requests are handled directly by the helpdesk without approval.",
+    },
+    "VPN": {
+        "risk_level": "L1",
+        "needs_approval": False,
+        "approval_role": "N/A",
+        "why": "VPN connectivity issues are handled directly by the helpdesk without approval.",
+    },
+    "Onboarding": {
+        "risk_level": "L1",
+        "needs_approval": False,
+        "approval_role": "N/A",
+        "why": "Onboarding requests follow the standard helpdesk checklist and do not require separate approval.",
+    },
+    "Other": {
+        "risk_level": "L1",
+        "needs_approval": False,
+        "approval_role": "N/A",
+        "why": "This request type is handled directly by the helpdesk without approval.",
+    },
+}
 
 # Priority keywords
 PRIORITY_KEYWORDS = {
@@ -263,29 +308,88 @@ def _retrieval_confidence_signals(results: List[Dict]) -> Tuple[float, float, fl
     return top1, top2, margin, n_results
 
 
-def triage_issue(issue_text: str, source: str = "cli_arg") -> Dict[str, Any]:
+_REQUEST_TYPE_TO_CATEGORY: Dict[str, str] = {
+    "vpn": "VPN",
+    "mfa": "MFA",
+    "2fa": "MFA",
+    "multi-factor": "MFA",
+    "access": "Access",
+    "access request": "Access",
+    "onboarding": "Onboarding",
+    "new hire": "Onboarding",
+    "password": "MFA",
+    "password reset": "MFA",
+    "sso": "MFA",
+}
+
+
+def extract_issue_form_fields(issue_text_raw: str) -> Dict[str, str]:
     """
-    Deterministic triage based on keywords. Supports multi-label: multiple categories can match.
-    Returns category (primary, by priority order), categories (list of matched in priority order), priority.
-    For github_issue, priority can come from explicit Urgency section.
+    Parse structured fields from a GitHub Issue Form before normalization.
+    Returns dict with 'request_type' and/or 'urgency' when found.
+    These are read from the raw text so they are available even after normalization drops those headers.
+    """
+    out: Dict[str, str] = {}
+    lines = (issue_text_raw or "").splitlines()
+    current_field: Optional[str] = None
+    for line in lines:
+        stripped = line.strip()
+        m = re.match(r"^###\s*(.+)$", stripped)
+        if m:
+            current_field = m.group(1).strip().lower().rstrip(":")
+        elif current_field and stripped and stripped not in ("_No response_", "No response"):
+            if current_field == "request type":
+                out["request_type"] = stripped.strip("- []").strip()
+                current_field = None
+            elif current_field == "urgency":
+                out["urgency"] = stripped.strip("- []").strip()
+                current_field = None
+    return out
+
+
+def triage_issue(issue_text: str, source: str = "cli_arg", form_fields: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """
+    Deterministic triage. For GitHub Issue Form sources, explicit 'Request Type' and 'Urgency'
+    fields (from form_fields) take priority over keyword scanning so the user's explicit selection
+    is never overridden by incidental body-text matches.
+    Keyword scanning is used as a fallback when form fields are absent (e.g. free-text CLI issues).
     """
     issue_lower = issue_text.lower()
+    form_fields = form_fields or {}
 
-    # Collect all matching categories in priority order (unique)
-    categories: List[str] = []
-    for cat in CATEGORY_PRIORITY:
-        if cat == "Other":
-            continue
-        keywords = CATEGORY_KEYWORDS.get(cat, [])
-        if any(kw in issue_lower for kw in keywords):
-            categories.append(cat)
-    if not categories:
-        categories = ["Other"]
+    # --- Category: explicit Request Type wins over keyword scan ---
+    explicit_request_type = (form_fields.get("request_type") or "").strip().lower()
+    explicit_category = _REQUEST_TYPE_TO_CATEGORY.get(explicit_request_type)
+
+    if explicit_category:
+        # Start with the explicit category; supplement with keyword scan for secondary labels
+        categories: List[str] = [explicit_category]
+        for cat in CATEGORY_PRIORITY:
+            if cat == "Other" or cat == explicit_category:
+                continue
+            keywords = CATEGORY_KEYWORDS.get(cat, [])
+            if any(kw in issue_lower for kw in keywords):
+                categories.append(cat)
+    else:
+        # No explicit type — fall back to keyword scan
+        categories = []
+        for cat in CATEGORY_PRIORITY:
+            if cat == "Other":
+                continue
+            keywords = CATEGORY_KEYWORDS.get(cat, [])
+            if any(kw in issue_lower for kw in keywords):
+                categories.append(cat)
+        if not categories:
+            categories = ["Other"]
+
     category = categories[0]  # primary
 
-    # Priority: for GitHub Issue Form, check explicit ### Urgency section first
+    # --- Priority: explicit Urgency field wins, then keyword scan ---
     priority = "Low"
-    if source == "github_issue":
+    explicit_urgency = (form_fields.get("urgency") or "").strip().lower()
+    if explicit_urgency in ("critical", "high", "medium", "low"):
+        priority = explicit_urgency.capitalize()
+    elif source == "github_issue":
         urgency_heading = re.search(r"###\s*urgency\s*:?\s*\n", issue_text, re.IGNORECASE)
         if urgency_heading:
             after = issue_text[urgency_heading.end():].split("\n")
@@ -376,17 +480,12 @@ def build_proposed_actions_struct(
         category = "Other"
     priority = triage.get("priority", "Low")
 
-    # L2 only for Access (minimal scope). Everything else is L1 (auto-execute).
-    if category == "Access":
-        risk_level = "L2"
-        approval_role_required = "IT Admin"
-        needs_approval = True
-        auto_execute = False
-    else:
-        risk_level = "L1"
-        approval_role_required = "N/A"  # not applicable; L1 auto-executes (stable string for parseability)
-        needs_approval = False
-        auto_execute = True
+    # Derive L1/L2 from TRIAGE_POLICY (single source of truth).
+    policy = TRIAGE_POLICY.get(category, TRIAGE_POLICY["Other"])
+    risk_level = policy["risk_level"]
+    needs_approval = policy["needs_approval"]
+    approval_role_required = policy["approval_role"]
+    auto_execute = not needs_approval
 
     status = "status:pending-approval" if needs_approval else "status:triaged"
     cat_labels = [f"cat:{c}" for c in categories]
@@ -403,6 +502,8 @@ def build_proposed_actions_struct(
         "labels_to_add": labels_to_add,
         "assignees": assignees,
         "comment_summary": comment_summary,
+        "_category": category,
+        "_categories": categories,
     }
 
 def _parse_proposed_plan_struct_from_comment(body: str) -> Optional[Dict]:
@@ -598,45 +699,36 @@ def _render_github_plan_comment(
     """
     _, source_map_plan = build_source_catalog(retrieved)
     valid_sids = set(source_map_plan.keys())
+    intermediate: Optional[Dict] = answer_data.get("intermediate") or {}
 
-    def _select_policy_source_id(source_map: Dict[str, Dict[str, str]]) -> Optional[str]:
-        """Best source_id for approval policy: prefer headings with approval/safety/human-in-loop etc.; else first sorted."""
-        policy_phrases = ("approval", "safety", "human-in-loop", "stop and escalate", "classification", "permission tier")
-        for sid in sorted(source_map.keys()):
-            heading = ((source_map[sid] or {}).get("heading") or "").lower()
-            if any(p in heading for p in policy_phrases):
-                return sid
-        return next(iter(sorted(source_map.keys())), None) if source_map else None
+    # Pre-compute cited source IDs (used both in Decision citation and Sources map filtering).
+    cited_source_ids: Set[str] = set()
+    if intermediate:
+        for step in (intermediate.get("summary_steps") or []):
+            if isinstance(step, dict):
+                cited_source_ids.update(step.get("source_ids") or [])
+        for bullet in (intermediate.get("evidence_bullets") or []):
+            if isinstance(bullet, dict):
+                sid_b = bullet.get("source_id")
+                if sid_b:
+                    cited_source_ids.add(sid_b)
+    filtered_source_map = {sid: m for sid, m in source_map_plan.items() if sid in cited_source_ids} if cited_source_ids else source_map_plan
 
-    def _extract_approval_snippet(content: str, max_len: int = 140) -> str:
-        """One short line from content mentioning approval/restricted/escalate; skip template field lines."""
-        keywords = ("approval", "restricted", "escalate")
-        noise_starts = ("action type:", "risk level:", "objective:", "expected result:", "verification", "scope", "preconditions", "owner", "review")
-        for line in (content or "").splitlines():
-            line = line.strip()
-            if not line or len(line) < 10:
-                continue
-            lower = line.lower()
-            if any(lower.startswith(p) for p in noise_starts):
-                continue
-            if any(kw in lower for kw in keywords):
-                return line[:max_len].rstrip() + ("..." if len(line) > max_len else "")
-        return ""
-
-    # source_id -> content for policy snippet (retrieved order matches S1, S2, ...)
-    content_by_sid: Dict[str, str] = {}
-    for i, r in enumerate(retrieved):
-        sid = f"S{i + 1}"
-        if sid in source_map_plan:
-            content_by_sid[sid] = r.get("content", "")
-
-    summary = _extract_request_summary(
-        issue_text_normalized,
-        fallback=(answer_data.get("answer") or "")[:160].strip() or "Request summary",
-    )
-    request_one = summary.get("request", "Request summary")
-    if len(request_one) > 160:
-        request_one = request_one[:160] + "..."
+    # Prefer the LLM-produced comment_summary for the request line; fall back to parsed summary.
+    request_display = (proposed_actions_struct.get("comment_summary") or "").strip()
+    if not request_display:
+        summary = _extract_request_summary(
+            issue_text_normalized,
+            fallback=(answer_data.get("answer") or "")[:160].strip() or "Request summary",
+        )
+        parts = [summary.get("request", "Request summary")]
+        if summary.get("reason"):
+            parts.append(summary["reason"])
+        if summary.get("duration"):
+            parts.append(summary["duration"])
+        request_display = " — ".join(p for p in parts if p)
+    if len(request_display) > 400:
+        request_display = request_display[:400] + "..."
 
     # Header
     requester_display = f"@{requester_login}" if (requester_login and requester_login != "Unknown") else "Unknown"
@@ -644,13 +736,9 @@ def _render_github_plan_comment(
         f"## {plan_title}",
         "",
         f"**Requester:** {requester_display} *({requester_role or 'Unknown'})*",
-        f"**Request:** {request_one}",
+        f"**Request:** {request_display}",
+        "",
     ]
-    if summary.get("reason"):
-        lines.append(f"**Reason:** {summary['reason']}")
-    if summary.get("duration"):
-        lines.append(f"**Duration:** {summary['duration']}")
-    lines.append("")
 
     needs_approval = proposed_actions_struct.get("needs_approval", True)
     risk_level = proposed_actions_struct.get("risk_level", "L2")
@@ -659,16 +747,12 @@ def _render_github_plan_comment(
     # Decision section
     lines.append("### Decision")
     lines.append("")
+    categories = proposed_actions_struct.get("_categories") or []
+    primary_category = categories[0] if categories else (proposed_actions_struct.get("_category") or "")
     if needs_approval:
         lines.append(f"**Status:** 🟡 Pending {approval_role} approval ({risk_level})")
         lines.append("")
-        policy_sid = _select_policy_source_id(source_map_plan) if source_map_plan else None
-        snippet = _extract_approval_snippet(content_by_sid.get(policy_sid or "", ""), 140) if policy_sid else ""
-        why = "This is an access change (L2) and requires IT Admin approval before the bot applies issue metadata updates."
-        if snippet:
-            why = why + " " + snippet
-        if policy_sid:
-            why = why + f" ({policy_sid})"
+        why = TRIAGE_POLICY.get(primary_category, TRIAGE_POLICY["Access"])["why"]
         lines.append(f"**Why:** {why}")
         lines.append("")
         lines.append("#### How to approve")
@@ -681,18 +765,30 @@ def _render_github_plan_comment(
     else:
         lines.append(f"**Status:** 🟢 Triaged ({risk_level})")
         lines.append("")
+        why = TRIAGE_POLICY.get(primary_category, TRIAGE_POLICY["Other"])["why"]
+        lines.append(f"**Why:** {why}")
+        lines.append("")
         lines.append("#### Auto-execution")
         lines.append("- No approval required. The bot will apply issue metadata immediately (e.g. label `status:triaged` → `status:executed`).")
     lines.append("")
 
-    # Recommended steps (up to 4)
+    # Recommended steps (show all, up to 5)
     lines.append("### Recommended steps")
     lines.append("")
+    retrieval_conf = answer_data.get("confidence", 1.0)
+    if retrieval_conf < CONF_ESCALATE_THRESHOLD:
+        lines.append(
+            f"> ⚠️ **Low retrieval confidence ({round(retrieval_conf * 100)}%)** — "
+            "no closely matching runbook was found for this issue type. "
+            "Steps below are best-effort from partially related documents and may not be accurate. "
+            "Consider asking the requester for more details, or escalate to IT helpdesk for manual triage."
+        )
+        lines.append("")
     steps_rendered: List[str] = []
     intermediate = answer_data.get("intermediate") or {}
     summary_steps = intermediate.get("summary_steps") or []
     if summary_steps:
-        for i, s in enumerate(summary_steps[:4]):
+        for i, s in enumerate(summary_steps[:5]):
             if not isinstance(s, dict):
                 continue
             step_text = (s.get("step") or "").strip()
@@ -702,7 +798,8 @@ def _render_github_plan_comment(
             source_ids = [x for x in (s.get("source_ids") or []) if x in valid_sids]
             cite = f" ({', '.join(sorted(source_ids))})" if source_ids else ""
             step_display = step_text[:200] + ("…" if len(step_text) > 200 else "")
-            if rationale:
+            # Filter out generic/uninformative rationale text
+            if rationale and rationale not in ("From cited evidence.", "From cited evidence"):
                 steps_rendered.append(f"{len(steps_rendered) + 1}. {step_display} — {rationale}{cite}")
             else:
                 steps_rendered.append(f"{len(steps_rendered) + 1}. {step_display}{cite}")
@@ -720,30 +817,44 @@ def _render_github_plan_comment(
     for line in steps_rendered:
         lines.append(line)
     if not steps_rendered:
-        lines.append("(No steps extracted.)")
+        if retrieval_conf < CONF_ESCALATE_THRESHOLD:
+            lines.append("1. Escalate to IT helpdesk for manual triage — provide the exact error message, system/app name, and steps already tried.")
+        else:
+            lines.append("(No steps extracted.)")
     lines.append("")
 
     # Details (collapsed)
     def _sources_map_line(sid: str, m: Dict) -> str:
         tier = m.get("tier") or ""
-        doc_anchor = (m.get("doc_name") or "") + (m.get("anchor") or "")
+        doc_name = m.get("doc_name") or ""
         prefix = f"{tier}:" if tier else ""
-        return f"{sid} -> {prefix}{doc_anchor} ({m.get('heading', '')})"
+        return f"{sid} -> {prefix}{doc_name} ({m.get('heading', '')})"
 
-    sources_map_lines = [_sources_map_line(sid, m) for sid, m in sorted(source_map_plan.items())]
+    sources_map_lines = [_sources_map_line(sid, m) for sid, m in sorted(filtered_source_map.items())]
     sources_map_block = "### Sources map\n\n" + "\n".join(sources_map_lines) + "\n\n" if sources_map_lines else ""
+    # Build a display copy of intermediate with confidence_reason replaced by a readable label.
+    intermediate_display = dict(intermediate) if intermediate else {}
+    conf_level = intermediate_display.get("confidence_level", "")
+    raw_conf_reason = intermediate_display.get("confidence_reason", "")
+    # Extract numeric conf= from the reason string for the label, fall back to level alone.
+    import re as _re
+    _conf_match = _re.search(r"conf=([0-9.]+)", raw_conf_reason or "")
+    if _conf_match:
+        conf_pct = round(float(_conf_match.group(1)) * 100)
+        intermediate_display["confidence_reason"] = f"{conf_level} ({conf_pct}%)"
+    elif conf_level:
+        intermediate_display["confidence_reason"] = conf_level
+
     details_content = (
         sources_map_block
         + "### Intermediate (evidence summary)\n\n```json\n"
-        + json.dumps(intermediate, indent=2)
+        + json.dumps(intermediate_display, indent=2)
         + "\n```\n\n### Intermediate meta\n\n```json\n"
         + json.dumps(answer_data.get("intermediate_meta", {}), indent=2)
         + "\n```\n\n### Proposed actions (struct)\n\n```json\n"
         + json.dumps(proposed_actions_struct, indent=2)
         + "\n```\n\n### Proposal meta\n\n```json\n"
         + json.dumps(proposal_meta, indent=2)
-        + "\n```\n\n### Proposal (LLM)\n\n```json\n"
-        + json.dumps(proposal if proposal else {}, indent=2)
         + "\n```\n"
     )
     lines.append("<details><summary>Details (evidence + struct)</summary>")
@@ -821,19 +932,35 @@ def extract_key_lines_for_llm(section_text: str, max_lines: int = 12) -> List[st
     if not lines:
         return []
 
-    # Concatenate colon-ended headers with next line (in document order) so LLM gets full evidence
+    # Concatenate colon-ended headers with ALL following sub-bullet lines so the LLM
+    # sees the full item. E.g. "2. Check admin console:\n - account enabled\n - VPN entitlement\n - reason codes"
+    # becomes one rich key_line instead of just "2. Check admin console: - account enabled".
     def _colon_only_then_merge(ordered_lines: List[str]) -> List[str]:
         merged: List[str] = []
         i = 0
         while i < len(ordered_lines):
             ln = ordered_lines[i]
             s = ln.rstrip()
-            idx = max(s.rfind(":"), s.rfind("："))
-            no_content_after_colon = (s.endswith(":") or s.endswith("：")) and (idx >= 0 and s[idx + 1 :].strip() == "")
+            no_content_after_colon = (s.endswith(":") or s.endswith("："))
             if no_content_after_colon and i + 1 < len(ordered_lines):
+                # Collect all immediately following sub-bullet lines (start with - or *)
+                sub_parts: List[str] = []
+                j = i + 1
+                while j < len(ordered_lines):
+                    nxt = (ordered_lines[j] or "").strip()
+                    if nxt and (nxt.startswith("-") or nxt.startswith("*") or nxt.startswith("•")):
+                        sub_parts.append(nxt)
+                        j += 1
+                    else:
+                        break
+                if sub_parts:
+                    merged.append(s + " " + "; ".join(sub_parts))
+                    i = j
+                    continue
+                # No sub-bullets: merge just the next non-empty line
                 next_ln = (ordered_lines[i + 1] or "").strip()
                 if next_ln:
-                    merged.append(ln.rstrip() + " " + next_ln)
+                    merged.append(s + " " + next_ln)
                     i += 2
                     continue
             merged.append(ln)
@@ -1113,7 +1240,6 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
                 {"text": "No accessible runbook sections were retrieved for this request.", "source_id": "N/A"},
                 {"text": "Escalate through the official IT support process or provide more details.", "source_id": "N/A"},
             ],
-            "clarifying_question": "What system/app and exact error message are you seeing?",
             "confidence_level": "Low",
             "confidence_reason": "No retrieved evidence available in accessible tiers.",
             "_retrieval_confidence_num": 0.25,
@@ -1213,17 +1339,9 @@ def _deterministic_intermediate(context_sections: List[Dict], issue_text: str) -
             "source_ids": fallback_sids if fallback_sids else [sources[0]["source_id"]] if sources else [],
         })
 
-    issue_lower = issue_text.lower()
-    needs_details = any(k in issue_lower for k in ["cannot", "can't", "unable", "not working", "doesn't work", "error"])
-    has_explicit_error = ("error:" in issue_lower) or ("authentication failed" in issue_lower) or ('stuck at "connecting"' in issue_lower) or ("stuck at 'connecting'" in issue_lower)
-    clarifying = ""
-    if needs_details and not has_explicit_error:
-        clarifying = "Which system/app is this for, and what is the exact error message (copy/paste if possible)?"
-
     return {
         "summary_steps": summary_steps[:5],
         "evidence_bullets": evidence_bullets[:8],
-        "clarifying_question": clarifying,
         "confidence_level": conf_level,
         "confidence_reason": conf_reason,
         "_retrieval_confidence_num": conf_num,
@@ -1298,7 +1416,7 @@ def _validate_intermediate_v2(
                     return True
         return False
 
-    for k in ["summary_steps", "evidence_bullets", "clarifying_question", "confidence_level", "confidence_reason"]:
+    for k in ["summary_steps", "evidence_bullets", "confidence_level", "confidence_reason"]:
         if k not in obj:
             return False, f"missing_field:{k}"
 
@@ -1375,12 +1493,6 @@ def _validate_intermediate_v2(
                     extra={"step_preview": step[:80] if step else ""},
                 )
 
-    cq = obj.get("clarifying_question")
-    if not isinstance(cq, str):
-        return False, "clarifying_question_not_string"
-    if cq and len(cq) > 240:
-        return False, "clarifying_question_too_long"
-
     cl = obj.get("confidence_level")
     if cl not in ("High", "Medium", "Low"):
         return False, "invalid_confidence_level"
@@ -1417,31 +1529,44 @@ def _call_openai_intermediate(
         "You are an internal IT helpdesk pipeline component. Extract-then-compose: steps MUST be derived from evidence key_lines only.\n"
         "Return STRICT JSON only (no markdown, no extra text).\n\n"
         "HARD RULES:\n"
-        "- evidence_bullets: array of 2-8 objects, each { \"source_id\": string, \"key_line_index\": integer } ONLY. Do NOT include \"text\". "
-        "key_line_index is 0-based into that source's key_lines array. Pick lines with concrete actions or factual statements. Prefer 0-based indices.\n"
-        "- Evidence must cite sources (2-8 bullets; valid source_ids). It is OK if citations come from only 1-2 source_ids. Prefer diversity when available, but not required.\n"
-        "- After selecting evidence_bullets, you may ONLY use those selected lines to write summary_steps. Do NOT use any key_line not selected in evidence_bullets.\n"
+        "- evidence_bullets: array of 3-8 objects, each { \"source_id\": string, \"key_line_index\": integer } ONLY. Do NOT include \"text\".\n"
+        "  * key_line_index is 0-based into that source's key_lines array.\n"
+        "  * For ANY source whose key_lines contains 2+ numbered items (\"1. ...\", \"2. ...\"), pick at least 2 indices from that source: "
+        "index 0 (the prerequisite/gate) AND index 1 (the main action). Do NOT pick only index 0 and ignore the rest.\n"
+        "  * This applies regardless of domain: access runbooks (confirm approval → add user), VPN runbooks (confirm SSO → check admin console), MFA runbooks, etc.\n"
+        "- Evidence must cite at least 2 distinct source_ids when multiple sources are provided.\n"
+        "- After selecting evidence_bullets, you may ONLY use those selected lines to write summary_steps.\n"
         "- summary_steps: each step MUST be derived ONLY from the key_lines referenced by evidence_bullets (extract-then-compose).\n"
+        "  * DEDUPLICATION (CRITICAL): If 2+ evidence bullets from different sources describe the SAME action concept "
+        "(e.g. 'restart VPN', 'close and reopen VPN', 'reconnect VPN' are all the same concept), "
+        "merge them into ONE step that cites ALL their source_ids. Do NOT produce separate steps for the same concept.\n"
         "  * PREFERRED: step is a substring or light compression of ONE cited evidence line (keep verb + object + condition).\n"
-        "  * ALLOWED: step stitched from key phrases from AT MOST TWO cited evidence lines (e.g. \"Confirm approval in ticket; add user to group\").\n"
-        "  * Each step MUST start with a concrete verb from this list: Confirm, Verify, Check, Ask, Add, Remove, Retry, Restart, Reconnect, Disconnect, Open, Close, Escalate, Ensure, Sign in, Have.\n"
-        "  * Prefer concrete executable actions; keep phrasing close to key_lines. Avoid abstract nouns unless they appear verbatim in key_lines.\n"
-        "  * No new actions: the step cannot mention an operation not present in the cited evidence texts. Concrete and executable only.\n"
-        "- Each step's source_ids MUST be a subset of evidence_bullets' source_ids; cite only the sources you actually used for that step.\n"
-        "- rationale is optional but if present must be <= 120 chars. If unsure, use \"From cited evidence.\" (not required).\n"
-        "- Prefer sources whose heading contains Step, Troubleshooting, Common Issues. Use Purpose/Summary/Scope only if no actionable key_lines.\n\n"
-        "Good step (extraction): evidence \"Confirm approval is present in the ticket\" -> step \"Confirm approval is present in the ticket\" or \"Confirm approval in ticket\".\n"
-        "Bad step (abstract): evidence says \"check the request form\" -> do NOT write \"Validate authorization\" or \"Check business justification\".\n\n"
+        "  * ALLOWED: step stitched from key phrases from 2+ cited lines when they describe the same concept or sequential sub-steps.\n"
+        "  * Each step MUST start with a concrete verb: Confirm, Verify, Check, Ask, Add, Remove, Retry, Restart, Reconnect, Disconnect, "
+        "Open, Close, Escalate, Ensure, Sign in, Have, Update, Set, Grant, Apply, Configure.\n"
+        "  * DETAIL PRESERVATION: When evidence contains substeps or conditions (\"for X, do Y\"), preserve them using semicolons.\n"
+        "  * PARAMETERIZATION: Incorporate concrete values from the user request (resource name, access level, duration) into steps.\n"
+        "  * No new actions: steps cannot mention operations not present in the cited evidence.\n"
+        "- Each step's source_ids MUST include ALL evidence_bullets that were merged into that step.\n"
+        "- rationale is optional (may be empty string). Only add rationale when evidence contains a clear reason/explanation.\n"
+        "- Prefer sources whose heading contains Step, Troubleshooting, Common Issues.\n\n"
+        "GOOD example (access — multi-item source): S2 key_lines[0]=\"1. Confirm approval present.\", key_lines[1]=\"2. Add user to group; set expiration.\"\n"
+        "  -> evidence: [{S2,0},{S2,1}]  -> step: \"Confirm approval in ticket; add user to correct group; set 7-day expiration\" citing [S2]\n"
+        "GOOD example (VPN — multi-item source): S1 key_lines[0]=\"1. Confirm SSO sign-in.\", key_lines[1]=\"2. Check admin console: account enabled, entitlement, reason codes.\"\n"
+        "  -> evidence: [{S1,0},{S1,1}]  -> step: \"Confirm SSO sign-in; check admin console for account status, entitlement, and auth failure reason codes\" citing [S1]\n"
+        "GOOD example (deduplication): S2=\"Restart VPN client service\", S3=\"Close VPN client, reopen it\", S5=\"Retry after restarting VPN app\"\n"
+        "  -> all describe 'restart/reconnect VPN' -> ONE step: \"Restart VPN client; sign out and sign back in; close and reopen if needed\" citing [S2,S3,S5]\n"
+        "BAD example: 3 separate steps for 'restart', 'close/reopen', 'retry' — they are the same concept.\n\n"
         "Output schema (v2):\n"
-        "evidence_bullets: array of 2-8 objects, each { \"source_id\": string, \"key_line_index\": integer }.\n"
-        "summary_steps: array of 2-5 objects, each { \"step\": string, \"rationale\": string (optional, <=120 chars), \"source_ids\": string[] }. source_ids non-empty when sources exist.\n"
-        "clarifying_question: string (max 240 chars). confidence_level: High | Medium | Low. confidence_reason: short string.\n"
+        "evidence_bullets: array of 3-8 objects, each { \"source_id\": string, \"key_line_index\": integer }.\n"
+        "summary_steps: array of 2-5 objects, each { \"step\": string, \"rationale\": string (optional, <=120 chars), \"source_ids\": string[] }.\n"
+        "confidence_level: High | Medium | Low. confidence_reason: short string.\n"
     )
 
     user_msg = (
         f"User request:\n{issue_text}\n\n"
         f"Sources (each has key_lines; reference by source_id and key_line_index):\n{json.dumps(compact_sources, ensure_ascii=False)}\n\n"
-        "Return JSON with keys: summary_steps, evidence_bullets (each { source_id, key_line_index } only), clarifying_question, confidence_level, confidence_reason."
+        "Return JSON with keys: summary_steps, evidence_bullets (each { source_id, key_line_index } only), confidence_level, confidence_reason."
     )
 
     raw = call_openai_chat(
@@ -1470,7 +1595,7 @@ def _call_openai_intermediate(
         eb = obj.get("evidence_bullets")
         if eb is None or not isinstance(eb, list):
             raise ValueError("evidence_bullets missing or not list")
-        if len(eb) < 2 or len(eb) > 8:
+        if len(eb) < 2 or len(eb) > 8:  # accept 2 as fallback minimum; prefer 3+
             raise ValueError("evidence_bullets must contain 2-8 items")
 
     # Fill evidence_bullets from key_line_index; LLM returns only source_id + key_line_index
@@ -1550,6 +1675,7 @@ def build_intermediate(
                 print(f"[build_intermediate] step[{i}] step={step_text!r} source_ids={cited} cited_evidence={cited_evidence}")
             det.pop("_retrieval_confidence_num", None)
             return det, {"used_llm": False, "fallback_reason": f"invalid_intermediate:{reason}"}
+        obj.pop("clarifying_question", None)
         return obj, {"used_llm": True, "fallback_reason": ""}
     except Exception as e:
         det.pop("_retrieval_confidence_num", None)
@@ -1567,7 +1693,7 @@ def validate_comment_summary(comment_summary: str, issue_text_normalized: str) -
     if not isinstance(comment_summary, str) or not comment_summary.strip():
         return True, ""
     cs = comment_summary.strip()
-    if len(cs) > 200:
+    if len(cs) > 400:
         return False, "comment_summary_too_long"
     issue_lower = (issue_text_normalized or "").lower()
 
@@ -1635,7 +1761,7 @@ def _validate_proposal(obj: Any) -> Tuple[bool, str]:
         cs = obj.get("comment_summary")
         if not isinstance(cs, str):
             return False, "comment_summary_not_string"
-        if len(cs) > 300:
+        if len(cs) > 400:
             return False, "comment_summary_too_long"
 
     # assignees optional
@@ -1659,7 +1785,6 @@ def _call_openai_proposal(api_key: str, model: str, issue_text: str, triage: Dic
     """
     # v2: use summary_steps for plan summary
     summary_steps = intermediate.get("summary_steps") or []
-    cq = (intermediate.get("clarifying_question") or "").strip()
     bullets_text = "\n".join([
         f"- {(s.get('step') or '')} — {(s.get('rationale') or '')}" if isinstance(s, dict) else str(s)
         for s in summary_steps[:5]
@@ -1669,23 +1794,24 @@ def _call_openai_proposal(api_key: str, model: str, issue_text: str, triage: Dic
             f"- {(b.get('text','') if isinstance(b, dict) else str(b))}"
             for b in (intermediate.get("evidence_bullets") or [])[:5]
         ])
-    cq_text = f"\nClarifying question: {cq}" if cq else ""
 
     system_msg = (
-        "You are an IT helpdesk assistant that writes a short proposed plan summary.\n"
+        "You are an IT helpdesk assistant that writes a one-sentence request summary for a GitHub comment.\n"
         "Return STRICT JSON only. No markdown.\n"
         "Allowed keys:\n"
-        "- comment_summary: a concise summary for a GitHub comment (<= 200 chars preferred)\n"
+        "- comment_summary: a complete one-sentence summary of what the user is requesting (target 1-2 sentences, max 400 chars)\n"
         "- assignees: optional list of GitHub usernames (strings), usually empty\n"
         "Rules:\n"
-        "- Do not invent actions beyond the provided bullets.\n"
+        "- Always include: what they need, what resource/system (exact name if given), and the reason.\n"
+        "- If a duration is mentioned (e.g. '7 days', '2 weeks'), always include it.\n"
+        "- Do not invent facts. Only use information present in the issue.\n"
         "- Do not include labels/risk/approval in the output.\n"
     )
 
     user_msg = (
         f"User issue:\n{issue_text}\n\n"
         f"Triage:\ncategory={triage.get('category')} priority={triage.get('priority')}\n\n"
-        f"Evidence bullets:\n{bullets_text}{cq_text}\n\n"
+        f"Evidence bullets:\n{bullets_text}\n\n"
         "Return JSON."
     )
 
@@ -1821,8 +1947,6 @@ def call_openai_chat(api_key: str, model: str, messages: List[Dict], max_tokens:
 
 def answer_from_intermediate(intermediate: Dict[str, Any], source_map: Optional[Dict[str, Dict[str, str]]] = None) -> Tuple[str, List[str]]:
     summary_steps = intermediate.get("summary_steps") or []
-    cq = (intermediate.get("clarifying_question") or "").strip()
-
     answer_lines = ["Here’s what the runbooks suggest (ACL-filtered):"]
     for s in summary_steps:
         if isinstance(s, dict):
@@ -2069,7 +2193,8 @@ def _citations_from_retrieved(retrieved: List[Dict]) -> List[Dict]:
 
 
 def _build_answer_and_actions(
-    args: Any, issue_text: str, retrieved: List[Dict], issue_text_source: str = "cli_arg"
+    args: Any, issue_text: str, retrieved: List[Dict], issue_text_source: str = "cli_arg",
+    issue_text_raw: str = ""
 ) -> Tuple[Dict, Dict, Dict, Optional[Dict], Dict]:
     _, source_map = build_source_catalog(retrieved)
     use_llm = bool(args.llm_intermediate)
@@ -2096,7 +2221,8 @@ def _build_answer_and_actions(
         "intermediate": intermediate,
         "intermediate_meta": intermediate_meta,
     }
-    triage_data = triage_issue(issue_text, source=issue_text_source or "cli_arg")
+    form_fields = extract_issue_form_fields(issue_text_raw) if issue_text_source == "github_issue" else {}
+    triage_data = triage_issue(issue_text, source=issue_text_source or "cli_arg", form_fields=form_fields)
     proposed_actions_struct = build_proposed_actions_struct(triage_data, answer_data["proposed_actions"])
     proposal, proposal_meta = build_proposal(
         issue_text=issue_text, triage=triage_data, intermediate=intermediate, use_llm=bool(args.llm_propose)
@@ -2567,7 +2693,7 @@ def main():
         retrieved, retriever_debug = _run_retrieval(args, issue_text, all_sections, repo_root)
 
         answer_data, triage_data, proposed_actions_struct, proposal, proposal_meta = _build_answer_and_actions(
-            args, issue_text, retrieved, issue_text_source
+            args, issue_text, retrieved, issue_text_source, issue_text_raw=issue_text_raw
         )
 
         output = _build_output_json(
