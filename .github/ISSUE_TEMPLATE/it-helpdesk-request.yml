@@ -78,15 +78,6 @@ body:
       required: false
 
   - type: textarea
-    id: steps_tried
-    attributes:
-      label: Steps already tried
-      description: What have you already tried? (optional)
-      placeholder: e.g. Restarted client, cleared cache, checked firewall
-    validations:
-      required: false
-
-  - type: textarea
     id: access_request_details
     attributes:
       label: Access request details
@@ -116,20 +107,3 @@ body:
     validations:
       required: false
 
-  - type: input
-    id: incident_timestamp
-    attributes:
-      label: Incident/Request Timestamp
-      description: When did this occur? (YYYY-MM-DD HH:MM). Optional.
-      placeholder: "2026-01-27 14:30"
-    validations:
-      required: false
-
-  - type: input
-    id: target_resolution_date
-    attributes:
-      label: Needed by / Target Resolution Date
-      description: When does this need to be resolved by? (YYYY-MM-DD). Optional.
-      placeholder: "2026-01-30"
-    validations:
-      required: false

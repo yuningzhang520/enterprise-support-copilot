@@ -284,8 +284,8 @@ def _heading_category(heading: str) -> str:
         # Fallback for "step" sections without a clear number
         return "actionable"
     
-    # Non-step actionable sections
-    if any(p in h for p in ("checklist", "procedure", "troubleshooting")):
+    # Non-step actionable sections — "safety notes" contains critical policy rules (approval chains, two-person rule)
+    if any(p in h for p in ("checklist", "procedure", "troubleshooting", "safety")):
         return "actionable"
     return "neutral"
 
@@ -318,7 +318,7 @@ def keyword_rerank_candidates(issue_text: str, candidates: List[Dict]) -> List[D
     return candidates
 
 
-def _apply_hybrid_diversity(candidates: List[Dict], top_k: int, max_per_doc: int = 3) -> List[Dict]:
+def _apply_hybrid_diversity(candidates: List[Dict], top_k: int, max_per_doc: int = 2) -> List[Dict]:
     """
     Post-filter: at most max_per_doc items per doc_path in the final list; fill in ranked order.
     Soft section diversity: when adding from same doc, prefer a new section (heading); only skip

@@ -219,7 +219,31 @@ def parse_markdown_sections(file_path: Path, tier: str) -> List[Dict]:
                 "content": section_text,
                 "anchor": f"#{slugify_heading(current_heading)}",
             })
-    
+
+    # Safety Notes co-injection (Option 1 parent-policy enrichment):
+    # Find the Safety Notes section for this document and prepend it to every
+    # numbered Step section. This ensures the LLM always has the policy context
+    # (approval chains, escalation triggers, compliance rules) alongside the
+    # procedural steps, without changing any retrieval or runtime logic.
+    safety_content = next(
+        (s["content"] for s in sections
+         if re.search(r"safety\s+notes?", s["heading"], re.IGNORECASE)),
+        None,
+    )
+    if safety_content:
+        for section in sections:
+            if re.search(r"\bstep\s+\d+\b", section["heading"], re.IGNORECASE):
+                # Prepend Safety Notes as a clearly labelled policy block.
+                # The "# ..." heading line is silently dropped by extract_key_lines_for_llm
+                # (heading lines starting with "#" are excluded from key_lines), so only
+                # the substantive checkbox lines (≥50 chars) surface in LLM evidence.
+                section["content"] = (
+                    "# Safety policy (applies to all steps in this runbook)\n"
+                    + safety_content.strip()
+                    + "\n\n"
+                    + section["content"]
+                )
+
     return sections
 
 
@@ -409,8 +433,7 @@ def triage_issue(issue_text: str, source: str = "cli_arg", form_fields: Optional
 def normalize_issue_text(issue_text: str, source: str) -> str:
     """
     For github_issue only: keep title + sections under GitHub Issue Form markdown headings.
-    Keeps retrieval-useful sections and Urgency (for triage alignment). Drops Request Type,
-    Incident/Request Timestamp, Needed by / Target Resolution Date.
+    Keeps retrieval-useful sections and Urgency (for triage alignment). Drops Request Type.
     Non-github sources: return issue_text.strip() unchanged.
     """
     if source != "github_issue":
@@ -761,7 +784,7 @@ def _render_github_plan_comment(
         lines.append("  - Labels: `pending-approval` → `status:executed` (and any other labels from the plan)")
         if proposed_actions_struct.get("assignees"):
             lines.append("  - Assignees may be added as specified in the plan.")
-        lines.append("- Note: `status:executed` means metadata updates only; it does not grant real-world access.")
+        lines.append("- Note: `status:executed` means this ticket is marked as processed — the real-world action (e.g., access provisioning) is carried out separately by IT Admin.")
     else:
         lines.append(f"**Status:** 🟢 Triaged ({risk_level})")
         lines.append("")
@@ -772,8 +795,8 @@ def _render_github_plan_comment(
         lines.append("- No approval required. The bot will apply issue metadata immediately (e.g. label `status:triaged` → `status:executed`).")
     lines.append("")
 
-    # Recommended steps (show all, up to 5)
-    lines.append("### Recommended steps")
+    # Next steps (show all, up to 5)
+    lines.append("### Next steps")
     lines.append("")
     retrieval_conf = answer_data.get("confidence", 1.0)
     if retrieval_conf < CONF_ESCALATE_THRESHOLD:
@@ -981,6 +1004,8 @@ def extract_key_lines_for_llm(section_text: str, max_lines: int = 12) -> List[st
         "objective:", "risk level:", "action type:", "expected result:",
         "preconditions", "scope", "owner & review", "related knowledge", "policies / docs",
         "tools & dashboards", "kb articles",
+        "readable by", "restricted:", "classification:", "acl tier",
+        "data classification", "who may cite",
     )
     # Standalone section headers (no actionable content); match after stripping markdown
     _NOISE_STANDALONE = (
@@ -988,9 +1013,23 @@ def extract_key_lines_for_llm(section_text: str, max_lines: int = 12) -> List[st
     )
 
     def is_scaffold_noise(ln: str) -> bool:
-        # Checkbox template lines
-        if re.match(r"^\-\s*\[\s*[xX ]\s*\]\s*", ln):
-            return True
+        # Bold-only section headers (e.g. "**Stop and escalate if:**", "**Approval required for:**")
+        # These are section labels with no actionable content; the real content is in the lines below them.
+        bold_header_m = re.match(r"^\*\*([^*]+)\*\*\s*$", ln.strip())
+        if bold_header_m:
+            inner = bold_header_m.group(1).strip().rstrip(":").strip()
+            # Drop if it's a short label (≤ 5 words) — pure section header, not an action
+            if len(inner.split()) <= 5:
+                return True
+
+        # Checkbox template lines — drop short/empty ones, but keep substantive policy/requirement lines
+        # (e.g. "- [ ] Write/admin access (any tier): manager + resource owner + Security" is a real rule)
+        checkbox_m = re.match(r"^\-\s*\[\s*[xX ]\s*\]\s*(.*)", ln)
+        if checkbox_m:
+            content = checkbox_m.group(1).strip()
+            if len(content) >= 50:
+                return False  # substantive policy line — keep it
+            return True  # short checklist item — drop it
         # Use this runbook when / Do NOT use
         lower = ln.lower()
         if lower.startswith(("use this runbook when", "do not use", "do not use this runbook")):
@@ -1043,6 +1082,69 @@ def extract_key_lines_for_llm(section_text: str, max_lines: int = 12) -> List[st
         if len(out) >= max_lines:
             break
     return out[:max_lines]
+
+
+_POLICY_HEADER = "# Safety policy (applies to all steps in this runbook)"
+
+def _extract_policy_lines_from_section(content: str) -> List[str]:
+    """
+    Extract substantive Safety Notes policy lines from a section whose content was
+    enriched by parse_markdown_sections (Safety Notes prepended with _POLICY_HEADER).
+
+    Returns clean text lines (checkbox prefix stripped) — e.g.:
+      "Write/admin access (any tier): manager + resource owner + Security (or equivalent)"
+
+    Returns [] if the section has no injected policy block.
+    Each line is scoped to THIS runbook only; the caller associates it with the source.
+    """
+    if _POLICY_HEADER not in content:
+        return []
+    start = content.index(_POLICY_HEADER) + len(_POLICY_HEADER)
+    rest = content[start:]
+    # The safety notes block ends at the first "---" separator (standard runbook section divider)
+    end_idx = len(rest)
+    for marker in ("\n---\n", "\n---"):
+        idx = rest.find(marker)
+        if idx != -1 and idx < end_idx:
+            end_idx = idx
+    policy_block = rest[:end_idx]
+    lines: List[str] = []
+    for raw in policy_block.split("\n"):
+        stripped = raw.strip()
+        m = re.match(r"^\-\s*\[\s*\]\s*(.*)", stripped)
+        if m:
+            text = m.group(1).strip()
+            if len(text) >= 50:  # same threshold as is_scaffold_noise — substantive lines only
+                lines.append(text)
+    return lines
+
+
+def _pick_relevant_policy_lines(policy_context: List[str], issue_text: str) -> List[str]:
+    """
+    Select the single most relevant policy line from a source's Safety Notes to inject
+    at index 0 of key_lines so the LLM's 'pick index 0' rule surfaces it as evidence.
+
+    Only injects when the access type can be clearly identified from the issue text,
+    and only selects lines that contain '+' (unconditional multi-party requirements).
+    Returns at most 1 line to minimise index displacement of procedural steps.
+    """
+    if not policy_context:
+        return []
+    issue_lower = issue_text.lower()
+    is_write_or_admin = any(
+        w in issue_lower for w in ["write access", " write ", "write permission", "admin access"]
+    )
+    is_read_only = any(w in issue_lower for w in ["read access", "read only", "read-only"]) and not is_write_or_admin
+
+    for line in policy_context:
+        if " + " not in line:
+            continue
+        line_lower = line.lower()
+        if is_write_or_admin and "write" in line_lower:
+            return [line]
+        if is_read_only and "read" in line_lower:
+            return [line]
+    return []
 
 
 def _pick_best_line(text: str) -> str:
@@ -1505,17 +1607,42 @@ def _validate_intermediate_v2(
 
 # Provide only extracted key_lines per source (no full content); LLM must output verbatim quotes from key_lines.
 def _call_openai_intermediate(
-    api_key: str, model: str, issue_text: str, context_sections: List[Dict]
+    api_key: str, model: str, issue_text: str, context_sections: List[Dict],
+    user_role: str = "Employee",
 ) -> Tuple[Dict[str, Any], Dict[str, Set[str]]]:
     """
     Call OpenAI to build intermediate (v2). Returns (intermediate_obj, key_lines_by_source_id).
     key_lines_by_source_id is used by _validate_intermediate_v2 to enforce verbatim evidence.
     """
     sources, _ = build_source_catalog(context_sections)
+    # Pre-filter: drop sections whose heading describes actions that are already done
+    # (the request has already been submitted by the time the bot runs).
+    _STALE_HEADING_PREFIXES = (
+        "submit", "identify the resource", "identify resource",
+    )
+    sources = [
+        s for s in sources
+        if not any(s.get("heading", "").lower().startswith(p) for p in _STALE_HEADING_PREFIXES)
+    ]
     key_lines_by_source_id: Dict[str, Set[str]] = {}
     compact_sources: List[Dict[str, Any]] = []
+    # Track which doc_paths have already had a [POLICY] line injected so that when
+    # multiple sections from the same runbook are retrieved (e.g. Step 2 and Step 3
+    # of rb-001) the identical Safety Notes policy line only appears once — on the
+    # highest-ranked source.  build_source_catalog returns sources in rank order.
+    seen_policy_docs: Set[str] = set()
     for s in sources:
-        key_lines = extract_key_lines_for_llm(s.get("content", ""), max_lines=12)
+        content = s.get("content", "")
+        key_lines = extract_key_lines_for_llm(content, max_lines=12)
+        # Inject the single most relevant Safety Notes policy line at index 0,
+        # but only for the first (highest-ranked) source from each document.
+        doc_path = s.get("doc_path", "")
+        if doc_path not in seen_policy_docs:
+            policy_ctx = _extract_policy_lines_from_section(content)
+            relevant_policy = _pick_relevant_policy_lines(policy_ctx, issue_text)
+            if relevant_policy:
+                key_lines = [f"[POLICY] {relevant_policy[0]}"] + key_lines
+                seen_policy_docs.add(doc_path)
         key_lines_by_source_id[s["source_id"]] = set(ln.strip() for ln in key_lines if ln.strip())
         compact_sources.append({
             "source_id": s["source_id"],
@@ -1533,13 +1660,18 @@ def _call_openai_intermediate(
         "  * key_line_index is 0-based into that source's key_lines array.\n"
         "  * For ANY source whose key_lines contains 2+ numbered items (\"1. ...\", \"2. ...\"), pick at least 2 indices from that source: "
         "index 0 (the prerequisite/gate) AND index 1 (the main action). Do NOT pick only index 0 and ignore the rest.\n"
+        "  * EXCEPTION — [POLICY] source: if key_lines[0] starts with '[POLICY]', pick at least 3 indices from that source: "
+        "0 ([POLICY] constraint), 1 (first procedural step), and 2 (second procedural step, if it exists).\n"
         "  * This applies regardless of domain: access runbooks (confirm approval → add user), VPN runbooks (confirm SSO → check admin console), MFA runbooks, etc.\n"
         "- Evidence must cite at least 2 distinct source_ids when multiple sources are provided.\n"
         "- After selecting evidence_bullets, you may ONLY use those selected lines to write summary_steps.\n"
         "- summary_steps: each step MUST be derived ONLY from the key_lines referenced by evidence_bullets (extract-then-compose).\n"
-        "  * DEDUPLICATION (CRITICAL): If 2+ evidence bullets from different sources describe the SAME action concept "
+        "  * DEDUPLICATION: If 2+ evidence bullets describe the SAME action concept "
         "(e.g. 'restart VPN', 'close and reopen VPN', 'reconnect VPN' are all the same concept), "
         "merge them into ONE step that cites ALL their source_ids. Do NOT produce separate steps for the same concept.\n"
+        "  * PHASE SEPARATION (CRITICAL): Do NOT merge steps that belong to different workflow phases. "
+        "For example, 'verify approval' is a different phase from 'provision access / add user to group' — keep them as separate steps. "
+        "Always produce at least 2 steps when the evidence covers multiple phases (e.g. approval → provisioning → verification).\n"
         "  * PREFERRED: step is a substring or light compression of ONE cited evidence line (keep verb + object + condition).\n"
         "  * ALLOWED: step stitched from key phrases from 2+ cited lines when they describe the same concept or sequential sub-steps.\n"
         "  * Each step MUST start with a concrete verb: Confirm, Verify, Check, Ask, Add, Remove, Retry, Restart, Reconnect, Disconnect, "
@@ -1549,7 +1681,30 @@ def _call_openai_intermediate(
         "  * No new actions: steps cannot mention operations not present in the cited evidence.\n"
         "- Each step's source_ids MUST include ALL evidence_bullets that were merged into that step.\n"
         "- rationale is optional (may be empty string). Only add rationale when evidence contains a clear reason/explanation.\n"
-        "- Prefer sources whose heading contains Step, Troubleshooting, Common Issues.\n\n"
+        "- Prefer sources whose heading contains Step, Troubleshooting, Common Issues.\n"
+        "POLICY LINE RULE: Some sources have a key_line at index 0 tagged '[POLICY] ...'. "
+        "This is a hard Safety Notes requirement from that specific runbook (e.g. '[POLICY] Write/admin access (any tier): manager + resource owner + Security'). "
+        "When a [POLICY] line is present: (1) always include it as an evidence_bullet, "
+        "(2) incorporate EVERY party/requirement it lists into the step — if [POLICY] says 'A + B + C', your step MUST mention A, B, AND C. "
+        "Self-check: count the '+'-separated parties in the [POLICY] line and verify your step names each one. "
+        "(3) treat it as the prerequisite gate; the next numbered item is the main action. "
+        "(4) If the [POLICY] line contains '(any tier)', the requirement is UNCONDITIONAL for every resource tier — "
+        "do NOT add 'if required', 'if applicable', 'if restricted', 'for restricted resources', or any conditional qualifier. "
+        "Even if other evidence bullets contain conditional phrasing (e.g. 'Security approval (for restricted resources)'), "
+        "the [POLICY] '(any tier)' mandate overrides it — write the step as if the requirement always applies. "
+        "Example: [POLICY] 'Write/admin access (any tier): manager + resource owner + Security (or equivalent)' → "
+        "step must say 'Confirm manager, resource owner, AND Security approval' — not just 2 of the 3.\n"
+        "STALE-ACTION RULE: The request has already been submitted (this IS the issue form). "
+        "Do NOT generate steps about 'submit the request', 'fill out the form', 'complete the intake', "
+        "or 'include resource / access level / justification / approver / duration in the request' — "
+        "all of that information is already captured in the submitted form. "
+        "If an evidence bullet is from a section titled 'Submit...' or 'Identify...', skip it entirely. "
+        "Focus only on what happens NEXT: approval, provisioning, verification.\n"
+        "RELEVANCE RULE: If an evidence bullet's content is clearly about a different domain than the user's request "
+        "(e.g. 'Confirm start date, location, employment type' for an access-grant request; or VPN steps for an MFA request), "
+        "do NOT generate a step from it — skip that evidence bullet entirely.\n"
+        "GROUNDING RULE: Only name specific approvers, systems, or parties if they appear "
+        "explicitly in your cited key_lines. Do not infer or add information not present in the evidence.\n\n"
         "GOOD example (access — multi-item source): S2 key_lines[0]=\"1. Confirm approval present.\", key_lines[1]=\"2. Add user to group; set expiration.\"\n"
         "  -> evidence: [{S2,0},{S2,1}]  -> step: \"Confirm approval in ticket; add user to correct group; set 7-day expiration\" citing [S2]\n"
         "GOOD example (VPN — multi-item source): S1 key_lines[0]=\"1. Confirm SSO sign-in.\", key_lines[1]=\"2. Check admin console: account enabled, entitlement, reason codes.\"\n"
@@ -1563,9 +1718,23 @@ def _call_openai_intermediate(
         "confidence_level: High | Medium | Low. confidence_reason: short string.\n"
     )
 
+    _role_framing = (
+        "ROLE-AWARE FRAMING: The viewer is an IT Admin processing this ticket. "
+        "Write summary_steps as a concrete action checklist — each step is something the IT Admin should DO "
+        "based on the runbook evidence (e.g. verify, confirm, execute, provision, check). "
+        "Use technical detail from the evidence; do not soften into passive language."
+        if user_role == "IT Admin" else
+        "ROLE-AWARE FRAMING: The viewer is the requester. "
+        "Write summary_steps from their perspective — what they should EXPECT to happen and how to track progress. "
+        "Focus on: what approvals are pending, what the outcome will be, how to follow up on the ticket."
+    )
+
     user_msg = (
+        f"User role: {user_role}\n"
+        f"{_role_framing}\n\n"
         f"User request:\n{issue_text}\n\n"
-        f"Sources (each has key_lines; reference by source_id and key_line_index):\n{json.dumps(compact_sources, ensure_ascii=False)}\n\n"
+        f"Sources (each has key_lines; index 0 may be a [POLICY] line — see POLICY LINE RULE):\n"
+        f"{json.dumps(compact_sources, ensure_ascii=False)}\n\n"
         "Return JSON with keys: summary_steps, evidence_bullets (each { source_id, key_line_index } only), confidence_level, confidence_reason."
     )
 
@@ -1576,7 +1745,7 @@ def _call_openai_intermediate(
             {"role": "system", "content": system_msg},
             {"role": "user", "content": user_msg},
         ],
-        max_tokens=450,
+        max_tokens=650,
         temperature=0.2,
     )
 
@@ -1632,6 +1801,7 @@ def build_intermediate(
     context_sections: List[Dict],
     issue_text: str,
     use_llm: bool,
+    user_role: str = "Employee",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Unified intermediate builder (v2 schema: summary_steps + evidence_bullets).
@@ -1652,7 +1822,7 @@ def build_intermediate(
     _, source_map = build_source_catalog(context_sections)
 
     try:
-        obj, key_lines_by_source_id = _call_openai_intermediate(api_key, model, issue_text, context_sections)
+        obj, key_lines_by_source_id = _call_openai_intermediate(api_key, model, issue_text, context_sections, user_role=user_role)
         # Reject old format (bullets) so we always use v2
         if isinstance(obj, dict) and "bullets" in obj and "evidence_bullets" not in obj:
             det.pop("_retrieval_confidence_num", None)
@@ -2194,11 +2364,11 @@ def _citations_from_retrieved(retrieved: List[Dict]) -> List[Dict]:
 
 def _build_answer_and_actions(
     args: Any, issue_text: str, retrieved: List[Dict], issue_text_source: str = "cli_arg",
-    issue_text_raw: str = ""
+    issue_text_raw: str = "", user_role: str = "Employee",
 ) -> Tuple[Dict, Dict, Dict, Optional[Dict], Dict]:
     _, source_map = build_source_catalog(retrieved)
     use_llm = bool(args.llm_intermediate)
-    intermediate, intermediate_meta = build_intermediate(retrieved, issue_text, use_llm=use_llm)
+    intermediate, intermediate_meta = build_intermediate(retrieved, issue_text, use_llm=use_llm, user_role=user_role)
     answer_text, proposed_actions = answer_from_intermediate(intermediate, source_map=source_map)
 
     top1, top2, margin, n_results = _retrieval_confidence_signals(retrieved)
@@ -2376,7 +2546,7 @@ def _apply_approved_actions(
         f"- Executed: {executed_display}\n"
         f"- Labels added: {labels_display}\n"
         f"- Assignees added: {assignees_display}\n\n"
-        "<details><summary>Machine-readable payload</summary>\n\n"
+        "<details><summary>Details</summary>\n\n"
         "```json\n"
         + json.dumps(payload, indent=2)
         + "\n```\n"
@@ -2693,7 +2863,7 @@ def main():
         retrieved, retriever_debug = _run_retrieval(args, issue_text, all_sections, repo_root)
 
         answer_data, triage_data, proposed_actions_struct, proposal, proposal_meta = _build_answer_and_actions(
-            args, issue_text, retrieved, issue_text_source, issue_text_raw=issue_text_raw
+            args, issue_text, retrieved, issue_text_source, issue_text_raw=issue_text_raw, user_role=role,
         )
 
         output = _build_output_json(
