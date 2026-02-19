@@ -2812,7 +2812,7 @@ def main():
     parser.add_argument("--retriever", choices=["keyword", "vector", "hybrid"], default="hybrid", help="Retrieval method: hybrid (default), keyword, or vector")
     parser.add_argument("--candidate_k", type=int, default=30, help="Candidate pool size for vector/hybrid (default: 30)")
     parser.add_argument("--rebuild_index", action="store_true", help="Force rebuild of vector index (workflows/vector_*.npz and .json)")
-    parser.add_argument("--hybrid_alpha", type=float, default=0.7, help="Hybrid retriever: final_score = alpha*kw_norm + (1-alpha)*vector_score; kw_norm in [0,1] (default: 0.7)")
+    parser.add_argument("--hybrid_alpha", type=float, default=0.4, help="Hybrid retriever: final_score = alpha*kw_norm + (1-alpha)*vector_score; kw_norm in [0,1] (default: 0.4)")
     parser.add_argument("--no_troubleshoot_bias", action="store_true", help="Disable troubleshooting intent bias in retrieval (bias ON by default: boosts verify/troubleshoot sections when query suggests trouble)")
     args = parser.parse_args()
     _start_audit = _time.perf_counter()

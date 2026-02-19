@@ -82,7 +82,7 @@ jobs:
           python -m src.run --mode github --github_stage propose \
             --repo "${{ github.repository }}" \
             --issue_number "${{ github.event.issue.number }}" \
-            --retriever hybrid --candidate_k 30 --top_k 3 \
+            --retriever hybrid --hybrid_alpha 0.4 --candidate_k 30 --top_k 6 \
             --llm_intermediate --llm_propose
 
       - name: Save venv cache (only on miss)
