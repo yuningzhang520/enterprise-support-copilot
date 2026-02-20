@@ -53,6 +53,7 @@ def _req_list(method: str, url: str, timeout: float = 30) -> List[Dict[str, Any]
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else []
 
+
 def get_issue(repo: str, issue_number: int) -> Dict[str, Any]:
     """
     Get a GitHub issue. Returns {title, body, ...}.
@@ -92,6 +93,7 @@ def list_comments(repo: str, issue_number: int) -> List[Dict[str, Any]]:
     return out
 
 
+
 def post_comment(repo: str, issue_number: int, body: str) -> Dict[str, Any]:
     """Post a comment on an issue. Allowlisted."""
     url = f"{_base_url(repo)}/issues/{issue_number}/comments"
@@ -101,12 +103,10 @@ def post_comment(repo: str, issue_number: int, body: str) -> Dict[str, Any]:
         err = e.read().decode("utf-8", errors="ignore")
         raise RuntimeError(f"GitHub API post_comment failed {e.code}: {err}") from e
 
+
 def get_issue_labels(repo: str, issue_number: int) -> List[str]:
-    url = f"{_base_url(repo)}/issues/{issue_number}"
-    headers = _auth_headers()
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        issue = json.loads(resp.read().decode("utf-8"))
+    """Return the list of label names on an issue."""
+    issue = get_issue(repo, issue_number)
     return [lb.get("name") for lb in issue.get("labels", []) if lb.get("name")]
 
 def add_labels(

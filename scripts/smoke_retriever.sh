@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke test: hybrid retriever (alpha=0.7) + keyword baseline (alpha=1.0). 5 queries, PASS/FAIL on hybrid.
+# Smoke test: hybrid retriever (alpha=0.4) + keyword baseline (alpha=1.0). 5 queries, PASS/FAIL on hybrid.
 # Run from repo root. Requires: python -m src.run, jq.
 set -euo pipefail
 
@@ -11,7 +11,7 @@ if ! command -v jq &>/dev/null; then
   exit 1
 fi
 
-DEFAULT_ALPHA=0.7
+DEFAULT_ALPHA=0.4
 RUN_CMD="python -m src.run --mode cli --user_id u001 --retriever hybrid --hybrid_alpha $DEFAULT_ALPHA --top_k 3"
 RUN_CMD_BASELINE="python -m src.run --mode cli --user_id u001 --retriever hybrid --hybrid_alpha 1.0 --top_k 3"
 FAILED=0

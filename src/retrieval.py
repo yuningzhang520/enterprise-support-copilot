@@ -9,7 +9,6 @@ Dev notes:
   so different ACL scopes (e.g. Employee vs IT Admin) do not share the same index and risk leaking restricted content.
 - Cache is also guarded by a content fingerprint; editing docs invalidates cache without --rebuild_index.
 """
-# given an issue_text + a bunch of ACL-filtered runbook sections, return the top_k most relevant sections, and return the "why we selected them" (score/debug) together.
 
 import hashlib
 import json
@@ -383,11 +382,9 @@ def retrieve(
         "hybrid_alpha": hybrid_alpha,
         "troubleshoot_bias": troubleshoot_bias,
         "troubleshoot_intent_detected": troubleshoot_intent if troubleshoot_bias else None,
-        "heading_bias_applied": True,
         "heading_bias_enabled": True,
     }
 
-# use tk overlap score to retrieve top_k sections
     if retriever_type == "keyword":
         from . import text_utils
         issue_tokens = text_utils.tokenize(issue_text)

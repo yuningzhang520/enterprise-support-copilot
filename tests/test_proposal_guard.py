@@ -14,7 +14,7 @@ from src.run import validate_comment_summary, normalize_issue_text, triage_issue
 
 
 class TestValidateCommentSummary(unittest.TestCase):
-    """Proposal comment_summary must not introduce user IDs, quoted names (including backticks), durations, or entities not in issue."""
+    """Proposal comment_summary must not introduce user IDs, quoted names (including backticks), durations, or entities not in issue. Hard limit: 400 chars."""
 
     def test_rejects_user_id_not_in_issue(self) -> None:
         """When proposal includes 'u001' but issue_text_normalized does NOT, validation rejects."""
@@ -78,9 +78,9 @@ class TestValidateCommentSummary(unittest.TestCase):
         self.assertIn("duration", reason)
 
     def test_rejects_too_long(self) -> None:
-        """comment_summary over 200 chars is rejected."""
+        """comment_summary over 400 chars is rejected."""
         issue = "Need access."
-        proposal = "A" * 201
+        proposal = "A" * 401
         ok, reason = validate_comment_summary(proposal, issue)
         self.assertFalse(ok)
         self.assertIn("too_long", reason)
