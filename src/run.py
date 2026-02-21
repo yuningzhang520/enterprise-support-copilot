@@ -23,6 +23,7 @@ GitHub execute:
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -450,12 +451,188 @@ def _get_comment_login(comment: Dict) -> str:
     return (login or "").strip() if isinstance(login, str) else ""
 
 
+def _parse_it_admin_steps_from_comment(body: str) -> Tuple[List[Dict], Dict]:
+    """Parse IT Admin steps embedded as a hidden HTML comment in a plan comment body.
+
+    Looks for <!-- IT_ADMIN_STEPS:{json} --> appended by the propose stage.
+    Returns (summary_steps, source_map) — both empty if marker is absent or malformed.
+    """
+    m = re.search(r"<!--\s*IT_ADMIN_STEPS:(.*?)-->", body, re.DOTALL)
+    if not m:
+        return [], {}
+    try:
+        data = json.loads(m.group(1).strip())
+        return data.get("summary_steps") or [], data.get("source_map") or {}
+    except (json.JSONDecodeError, AttributeError):
+        return [], {}
+
+
+def _find_it_admin_user_id(directory: Dict) -> Optional[str]:
+    """Return the first IT Admin user_id from the directory, or None."""
+    for uid, info in directory.items():
+        if (info.get("role") or "") == "IT Admin":
+            return uid
+    return None
+
+
+def _build_it_admin_pipeline_result(
+    issue_text: str,
+    repo_root: Path,
+    directory: Dict,
+    retriever: str = "keyword",
+    hybrid_alpha: float = 0.4,
+    top_k: int = 4,
+    llm_intermediate: bool = False,
+) -> Tuple[List[Dict], Dict]:
+    """Run retrieval + intermediate as the first IT Admin in the directory.
+
+    Three call sites:
+      L2 propose-stage embed: retriever=hybrid, llm_intermediate=True → same quality as GitHub comment.
+        Results are written into a hidden HTML comment for the execute stage to consume.
+      L1 propose-stage Slack: retriever=hybrid, llm_intermediate=True (via pipeline_args) → direct Slack.
+      Execute-stage fallback (old issues / embed failed): keyword, llm_intermediate=False.
+
+    Returns (summary_steps, source_map) — both empty on any failure.
+    """
+    import types
+
+    it_admin_id = _find_it_admin_user_id(directory)
+    if not it_admin_id:
+        return [], {}
+    it_admin_info = resolve_user(it_admin_id, directory)
+    if not it_admin_info:
+        return [], {}
+
+    all_sections = _load_sections(repo_root, it_admin_info["allowed_tiers"])
+    fake_args = types.SimpleNamespace(
+        retriever=retriever,
+        top_k=top_k,
+        candidate_k=top_k * 5,
+        rebuild_index=False,
+        hybrid_alpha=hybrid_alpha,
+        no_troubleshoot_bias=False,
+        llm_intermediate=llm_intermediate,
+        llm_propose=False,
+        mode="cli",
+    )
+    retrieved, _ = _run_retrieval(fake_args, issue_text, all_sections, repo_root)
+    _, source_map = build_source_catalog(retrieved)
+    intermediate, _ = build_intermediate(retrieved, issue_text, use_llm=llm_intermediate, user_role="IT Admin")
+
+    summary_steps = intermediate.get("summary_steps") or []
+    cited_sids = {
+        sid
+        for step in summary_steps
+        if isinstance(step, dict)
+        for sid in (step.get("source_ids") or [])
+    }
+    filtered_source_map = {sid: info for sid, info in source_map.items() if sid in cited_sids}
+    return summary_steps, filtered_source_map
+
+
+def _slack_notify_after_execute(
+    *,
+    repo: str,
+    issue_number: int,
+    issue_title: str,
+    proposed_actions_struct: Dict,
+    requester_login: str,
+    requester_role: str,
+    issue_text: str,
+    repo_root: Path,
+    directory: Dict,
+    # Pre-computed IT Admin steps parsed from the hidden plan comment marker.
+    # When provided, the IT Admin pipeline re-run is skipped entirely.
+    it_admin_steps: Optional[List[Dict]] = None,
+    it_admin_source_map: Optional[Dict] = None,
+    # Fallback pipeline settings used only when it_admin_steps is None (L1 path).
+    pipeline_args: Optional[Any] = None,
+) -> None:
+    """Fire Slack notifications after an issue is executed.
+
+    Reads webhook URLs from SLACK_WEBHOOK_QUEUE and SLACK_WEBHOOK_URGENT env vars.
+    Silently no-ops when both are unset (local CLI runs, missing secrets, etc.).
+    Errors are printed to stderr but never raise — notifications are best-effort.
+    """
+    from . import slack_bot
+
+    webhook_queue = os.environ.get("SLACK_WEBHOOK_QUEUE", "")
+    webhook_urgent = os.environ.get("SLACK_WEBHOOK_URGENT", "")
+    if not webhook_queue and not webhook_urgent:
+        return
+
+    # Use executed-state labels: swap any propose-time status:* for status:executed
+    raw_labels = list(proposed_actions_struct.get("labels_to_add") or [])
+    labels = [
+        "status:executed" if lb.startswith("status:") else lb
+        for lb in raw_labels
+    ]
+    priority = next((lb[5:].capitalize() for lb in labels if lb.startswith("prio:")), "Low")
+    request_summary = (proposed_actions_struct.get("comment_summary") or "")[:300]
+    issue_url = f"https://github.com/{repo}/issues/{issue_number}" if repo and issue_number else ""
+
+    base_kwargs: Dict = dict(
+        title=issue_title,
+        labels=labels,
+        priority=priority,
+        requester_login=requester_login,
+        requester_role=requester_role,
+        request_summary=request_summary,
+        issue_url=issue_url,
+    )
+
+    queue_ok = False
+    urgent_ok = False
+
+    try:
+        slack_bot.notify_queue(webhook_queue, **base_kwargs)
+        queue_ok = bool(webhook_queue)
+    except Exception as exc:
+        print(f"[slack] queue notification failed: {exc}", file=sys.stderr)
+
+    if priority in ("High", "Critical") and webhook_urgent:
+        summary_steps: List[Dict] = []
+        source_map: Dict = {}
+        if it_admin_steps is not None:
+            # L2 path: use pre-computed hybrid+LLM steps from hidden plan comment marker.
+            summary_steps = it_admin_steps
+            source_map = it_admin_source_map or {}
+        elif issue_text:
+            # L1 path (or old issues without hidden marker): re-run as IT Admin.
+            # pipeline_args carries hybrid settings from the propose stage.
+            try:
+                summary_steps, source_map = _build_it_admin_pipeline_result(
+                    issue_text,
+                    repo_root,
+                    directory,
+                    retriever=getattr(pipeline_args, "retriever", "keyword"),
+                    hybrid_alpha=getattr(pipeline_args, "hybrid_alpha", 0.4),
+                    top_k=getattr(pipeline_args, "top_k", 4),
+                    llm_intermediate=getattr(pipeline_args, "llm_intermediate", False),
+                )
+            except Exception as exc:
+                print(f"[slack] IT Admin pipeline re-run failed: {exc}", file=sys.stderr)
+        try:
+            slack_bot.notify_urgent(
+                webhook_urgent,
+                **base_kwargs,
+                summary_steps=summary_steps,
+                source_map=source_map,
+            )
+            urgent_ok = True
+        except Exception as exc:
+            print(f"[slack] urgent notification failed: {exc}", file=sys.stderr)
+
+    return {"queue": queue_ok, "urgent": urgent_ok}
+
+
 def _run_execute_stage(
     args: Any,
     repo_root: Path,
     audit_path: Path,
     start_time_perf: float,
     by_github_username: Dict,
+    directory: Dict,
 ) -> Dict[str, Any]:
     from . import github_bot
     audit_record = {
@@ -554,6 +731,46 @@ def _run_execute_stage(
         audit_record["approval_actor_role"] = approval_actor_role
         audit_record["executed_actions"] = executed_actions
         audit_record["execution_result"] = execution_result
+
+        if execution_result == "success":
+            try:
+                gh_issue = github_bot.get_issue(args.repo, args.issue_number)
+                issue_title = (gh_issue.get("title") or f"Issue #{args.issue_number}").strip()
+                issue_body = (gh_issue.get("body") or "").strip()
+                issue_text_for_slack = (issue_title + "\n\n" + issue_body).strip() if issue_body else issue_title
+            except Exception:
+                issue_title = f"Issue #{args.issue_number}"
+                issue_text_for_slack = ""
+            # Parse requester from the plan comment body: "**Requester:** @login *(Role)*"
+            requester_login_slack = "Unknown"
+            requester_role_slack = "Unknown"
+            plan_body_text = (plan_comment or {}).get("body", "")
+            if plan_body_text:
+                m = re.search(
+                    r"\*\*Requester:\*\*\s+@?(\S+)\s+\*\(([^)]+)\)\*",
+                    plan_body_text,
+                )
+                if m:
+                    requester_login_slack = m.group(1)
+                    requester_role_slack = m.group(2)
+            # Use IT Admin steps pre-computed by propose stage (hybrid+LLM quality).
+            # Falls back to keyword re-run inside _slack_notify_after_execute if absent.
+            it_admin_steps, it_admin_source_map = _parse_it_admin_steps_from_comment(plan_body_text)
+            slack_result = _slack_notify_after_execute(
+                repo=args.repo,
+                issue_number=args.issue_number,
+                issue_title=issue_title,
+                proposed_actions_struct=struct_for_execute,
+                requester_login=requester_login_slack,
+                requester_role=requester_role_slack,
+                issue_text=issue_text_for_slack,
+                repo_root=repo_root,
+                directory=directory,
+                it_admin_steps=it_admin_steps if it_admin_steps else None,
+                it_admin_source_map=it_admin_source_map if it_admin_steps else None,
+            )
+            audit_record["slack_notified"] = slack_result
+
         _finalize_audit(audit_record, audit_path, repo_root, start_time_perf)
         return _out(approval_status, approval_actor_login or "", approval_actor_role, executed_actions, execution_result)
 
@@ -583,6 +800,7 @@ def _write_audit_and_maybe_github(
     issue_text_raw: str,
     issue_text_normalized: str,
     requester_login: Optional[str] = None,
+    directory: Optional[Dict] = None,
 ) -> None:
     import time as _time
     debug_retrieved = output["debug"]["retrieved"]
@@ -638,7 +856,8 @@ def _write_audit_and_maybe_github(
                     proposal_meta=proposal_meta,
                     llm_propose=bool(args.llm_propose),
                 )
-                github_bot.post_comment(args.repo, args.issue_number, plan_body)
+                comment_response = github_bot.post_comment(args.repo, args.issue_number, plan_body)
+                comment_id = (comment_response or {}).get("id")
                 labels = list(proposed_actions_struct.get("labels_to_add") or [])
                 if labels:
                     github_bot.add_labels(args.repo, args.issue_number, labels, remove_prefixes=["status:"])
@@ -648,6 +867,35 @@ def _write_audit_and_maybe_github(
                     audit_record["execution_result"] = "propose_and_execute"
                 else:
                     audit_record["execution_result"] = "propose_only"
+                    # L2: compute IT Admin steps (hybrid+LLM, same quality as main run) and embed
+                    # as a hidden HTML comment so the execute stage can use them for Slack without
+                    # re-running retrieval. This runs after the user-visible comment is already posted.
+                    if comment_id and directory:
+                        try:
+                            admin_steps, admin_source_map = _build_it_admin_pipeline_result(
+                                issue_text_normalized,
+                                repo_root,
+                                directory,
+                                retriever=getattr(args, "retriever", "hybrid"),
+                                hybrid_alpha=getattr(args, "hybrid_alpha", 0.4),
+                                top_k=getattr(args, "top_k", 6),
+                                llm_intermediate=getattr(args, "llm_intermediate", False),
+                            )
+                            if admin_steps:
+                                hidden = json.dumps(
+                                    {"summary_steps": admin_steps, "source_map": admin_source_map},
+                                    separators=(",", ":"),
+                                )
+                                github_bot.edit_comment(
+                                    args.repo, comment_id,
+                                    plan_body + f"\n\n<!-- IT_ADMIN_STEPS:{hidden} -->",
+                                )
+                                audit_record["it_admin_embed"] = "success"
+                            else:
+                                audit_record["it_admin_embed"] = "empty_steps"
+                        except Exception as embed_err:
+                            print(f"[it_admin_embed] failed: {embed_err}", file=sys.stderr)
+                            audit_record["it_admin_embed"] = f"error:{embed_err}"
         except Exception as e:
             audit_record["execution_result"] = "error"
             audit_record["error"] = str(e)
@@ -685,7 +933,7 @@ def main():
     directory, by_github_username = _load_directory_or_exit(repo_root)
 
     if args.mode == "github" and getattr(args, "github_stage", "propose") == "execute":
-        output = _run_execute_stage(args, repo_root, audit_path, _start_audit, by_github_username)
+        output = _run_execute_stage(args, repo_root, audit_path, _start_audit, by_github_username, directory)
         print(json.dumps(output, indent=2))
         return
 
@@ -737,7 +985,25 @@ def main():
             retrieved, retriever_debug, by_github_username, repo_root, audit_path, _start_audit,
             issue_text_source, issue_text_raw, issue_text,
             requester_login=issue_author_login,
+            directory=directory,
         )
+
+        # L1 auto-execute: fire Slack notification (propose stage handles L1 immediately)
+        if args.mode == "github" and not proposed_actions_struct.get("needs_approval"):
+            issue_title = (issue_text_raw.split("\n")[0].strip() if issue_text_raw else issue_text[:80].strip())
+            slack_result = _slack_notify_after_execute(
+                repo=args.repo,
+                issue_number=args.issue_number,
+                issue_title=issue_title,
+                proposed_actions_struct=proposed_actions_struct,
+                requester_login=issue_author_login or getattr(args, "user_id", None) or "Unknown",
+                requester_role=role,
+                issue_text=issue_text,
+                repo_root=repo_root,
+                directory=directory,
+                pipeline_args=args,  # hybrid retrieval available in propose stage
+            )
+            output.setdefault("debug", {})["slack_notified"] = slack_result
 
     print(json.dumps(output, indent=2))
     if getattr(args, "_github_author_unresolved", False):

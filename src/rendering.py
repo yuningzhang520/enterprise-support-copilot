@@ -278,6 +278,7 @@ def _render_github_plan_comment(
         lines.append("")
         lines.append("#### Auto-execution")
         lines.append("- No approval required. The bot will apply issue metadata immediately (e.g. label `status:triaged` → `status:executed`).")
+        lines.append("- Note: `status:executed` means this ticket is marked as processed — the real-world action (e.g., access provisioning) is carried out separately by IT Admin.")
     lines.append("")
 
     # Next steps (show all, up to 5)

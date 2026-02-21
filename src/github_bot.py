@@ -104,6 +104,16 @@ def post_comment(repo: str, issue_number: int, body: str) -> Dict[str, Any]:
         raise RuntimeError(f"GitHub API post_comment failed {e.code}: {err}") from e
 
 
+def edit_comment(repo: str, comment_id: int, body: str) -> None:
+    """Edit (PATCH) an existing issue comment by its comment_id. Allowlisted."""
+    url = f"{_base_url(repo)}/issues/comments/{comment_id}"
+    try:
+        _req("PATCH", url, data={"body": body})
+    except urllib.error.HTTPError as e:
+        err = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"GitHub API edit_comment failed {e.code}: {err}") from e
+
+
 def get_issue_labels(repo: str, issue_number: int) -> List[str]:
     """Return the list of label names on an issue."""
     issue = get_issue(repo, issue_number)

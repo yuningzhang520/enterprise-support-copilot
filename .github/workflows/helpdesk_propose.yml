@@ -75,6 +75,8 @@ jobs:
           HF_HOME: ${{ github.workspace }}/.cache/huggingface
           TRANSFORMERS_CACHE: ${{ github.workspace }}/.cache/huggingface
           TORCH_HOME: ${{ github.workspace }}/.cache/torch
+          SLACK_WEBHOOK_QUEUE: ${{ secrets.SLACK_WEBHOOK_QUEUE }}
+          SLACK_WEBHOOK_URGENT: ${{ secrets.SLACK_WEBHOOK_URGENT }}
           # Optional: when hf-cache hit, reduce log noise: TRANSFORMERS_OFFLINE=1
           # Optional: HF progress bars off: HF_HUB_DISABLE_PROGRESS_BARS=1
         run: |
