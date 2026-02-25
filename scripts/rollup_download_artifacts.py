@@ -47,15 +47,21 @@ def _api_get(path: str, token: str) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Raises HTTPError on any redirect so we can extract the Location manually."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
 def _download_bytes(url: str, token: str) -> bytes:
     """
     Download an artifact zip from GitHub's API, handling the Azure redirect correctly.
 
-    GitHub's artifact download endpoint returns a 302 redirect to Azure Blob Storage.
-    Python's urllib propagates ALL request headers (including Authorization) on redirect,
-    and Azure rejects the Bearer token with HTTP 401. We therefore handle the redirect
-    manually: disable auto-redirect to capture the Location header, then make a second
-    request to Azure with no auth header.
+    GitHub's artifact download endpoint returns a 302 to Azure Blob Storage.
+    Python's urllib propagates ALL headers (including Authorization) on redirect;
+    Azure rejects the Bearer token with 401. We stop at the 302, extract the
+    Location URL from the error headers, then download from Azure with no auth.
     """
     req = urllib.request.Request(
         url,
@@ -65,13 +71,9 @@ def _download_bytes(url: str, token: str) -> bytes:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    # Build an opener without HTTPRedirectHandler so the 302 surfaces as an HTTPError
-    # instead of being followed automatically (which would send auth to Azure).
-    opener = urllib.request.build_opener()
-    opener.handlers = [
-        h for h in opener.handlers
-        if not isinstance(h, urllib.request.HTTPRedirectHandler)
-    ]
+    # _NoRedirectHandler is a subclass of HTTPRedirectHandler; build_opener skips
+    # the default HTTPRedirectHandler in favour of ours, which raises on redirect.
+    opener = urllib.request.build_opener(_NoRedirectHandler())
 
     azure_url = ""
     try:
@@ -84,7 +86,7 @@ def _download_bytes(url: str, token: str) -> bytes:
         if not azure_url:
             raise RuntimeError(f"Redirect {exc.code} but no Location header") from exc
 
-    # Download from Azure Blob Storage without the Authorization header
+    # Download from Azure Blob Storage — no Authorization header
     with urllib.request.urlopen(urllib.request.Request(azure_url), timeout=120) as resp:
         return resp.read()
 
