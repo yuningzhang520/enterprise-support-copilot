@@ -1,0 +1,69 @@
+# Admin rollup workflow: downloads per-run audit artifacts from recent successful
+# helpdesk runs, merges them into a temporary SQLite DB, runs analytics queries,
+# and publishes a Markdown report to the Job Summary and as a downloadable artifact.
+#
+# Triggers:
+#   - Manual: Actions → "Audit Rollup" → Run workflow (choose window + max_runs)
+#   - Automatic: daily at 08:00 UTC
+#
+# No external DB required. No files committed to the repo.
+name: Audit Rollup
+
+on:
+  workflow_dispatch:
+    inputs:
+      window:
+        description: "Time window for aggregation"
+        type: choice
+        options: ["24h", "7d", "30d"]
+        default: "7d"
+      max_runs:
+        description: "Max recent runs to include per workflow (default: 50)"
+        type: number
+        default: 50
+  schedule:
+    - cron: "0 8 * * *"   # daily at 08:00 UTC
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  rollup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download audit artifacts from recent runs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/audit_logs
+          python scripts/rollup_download_artifacts.py \
+            --repo "${{ github.repository }}" \
+            --workflows helpdesk_propose.yml helpdesk_execute.yml \
+            --window "${{ github.event.inputs.window || '7d' }}" \
+            --max_runs "${{ github.event.inputs.max_runs || 50 }}" \
+            --out_dir /tmp/audit_logs
+
+      - name: Run rollup queries and write report
+        run: |
+          python scripts/run_rollup_queries.py \
+            --log_dir /tmp/audit_logs \
+            --window "${{ github.event.inputs.window || '7d' }}" \
+            --out workflows/audit_rollup_report.md
+          # Also append to Job Summary so it's visible directly on this run's page
+          cat workflows/audit_rollup_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload rollup report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-rollup-${{ github.run_id }}
+          path: workflows/audit_rollup_report.md
+          retention-days: 90
+          if-no-files-found: warn

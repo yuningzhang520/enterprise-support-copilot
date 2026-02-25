@@ -228,7 +228,7 @@ def _finalize_audit(
     from . import audit
     latency_ms = round((_time.perf_counter() - start_time_perf) * 1000)
     audit_record["latency_ms"] = latency_ms
-    audit.append_jsonl(audit_record, path=audit_path, repo_root=repo_root)
+    audit.append_record(audit_record, path=audit_path, repo_root=repo_root)
 
 
 def _maybe_post_rejection_comment(

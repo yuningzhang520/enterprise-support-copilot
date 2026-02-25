@@ -69,11 +69,28 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SLACK_WEBHOOK_QUEUE: ${{ secrets.SLACK_WEBHOOK_QUEUE }}
           SLACK_WEBHOOK_URGENT: ${{ secrets.SLACK_WEBHOOK_URGENT }}
+          AUDIT_BACKEND: jsonl
         run: |
           source .venv/bin/activate
           python -m src.run --mode github --github_stage execute \
             --repo "${{ github.repository }}" \
-            --issue_number "${{ github.event.issue.number }}"
+            --issue_number "${{ github.event.issue.number }}" \
+            | tee /tmp/pipeline_out.json
+
+      - name: Write Step Summary
+        if: always()
+        run: |
+          source .venv/bin/activate
+          python scripts/write_step_summary.py
+
+      - name: Upload audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-${{ github.run_id }}
+          path: workflows/audit_log.jsonl
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Save venv cache (only on miss)
         if: steps.venv-cache.outputs.cache-hit != 'true'
