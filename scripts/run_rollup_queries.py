@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     executed_actions        TEXT,
     proposed_actions_struct TEXT,
     triage                  TEXT,
-    it_admin_allowed_tiers  TEXT
+    it_admin_allowed_tiers  TEXT,
+    it_admin_citations      TEXT
 );
 """
 
@@ -84,8 +85,8 @@ def _build_db(jsonl_files: List[Path]) -> sqlite3.Connection:
                     approval_status, approval_actor_login, approval_actor_role,
                     execution_result, latency_ms, estimated_cost,
                     allowed_tiers, citations, executed_actions,
-                    proposed_actions_struct, triage, it_admin_allowed_tiers
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    proposed_actions_struct, triage, it_admin_allowed_tiers, it_admin_citations
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     rec.get("timestamp", ""),
@@ -108,6 +109,7 @@ def _build_db(jsonl_files: List[Path]) -> sqlite3.Connection:
                     json.dumps(rec.get("proposed_actions_struct") or {}),
                     json.dumps(triage),
                     json.dumps(rec["it_admin_allowed_tiers"]) if rec.get("it_admin_allowed_tiers") is not None else None,
+                    json.dumps(rec["it_admin_citations"]) if rec.get("it_admin_citations") is not None else None,
                 ),
             )
             inserted += 1
@@ -170,10 +172,11 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
         ORDER BY Tickets DESC
     """)
     top_role = r[0][0] if r else "—"
+    propose_total = sum(row[1] for row in r)  # denominator from the filtered query, not total_records
     parts.append(_section(
         "Volume by Role", "Ticket count and share per requester role",
         h, r,
-        f"**{top_role}** submitted the most tickets ({r[0][1] if r else 0} of {total_records} total).",
+        f"**{top_role}** submitted the most tickets ({r[0][1] if r else 0} of {propose_total} total).",
     ))
 
     # 2. approval_outcomes
@@ -214,7 +217,10 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
         SELECT
             'Approver (Slack, L2 only)'                          AS Perspective,
             'IT Admin'                                           AS Role,
-            COUNT(*)                                             AS Tickets,
+            -- Count all L2 tickets (needs_approval=true) regardless of field availability
+            SUM(CASE WHEN json_extract(proposed_actions_struct, '$.needs_approval') = 1
+                     THEN 1 ELSE 0 END)                         AS Tickets,
+            -- Restricted access only populated after the it_admin_allowed_tiers code change
             SUM(CASE WHEN it_admin_allowed_tiers IS NOT NULL
                       AND json_type(it_admin_allowed_tiers) = 'array'
                       AND EXISTS (
@@ -223,7 +229,6 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
                       ) THEN 1 ELSE 0 END)                      AS With_Restricted_Access
         FROM audit_log
         WHERE triage_category != ''
-          AND it_admin_allowed_tiers IS NOT NULL
 
         ORDER BY Perspective, With_Restricted_Access DESC
     """)
@@ -259,40 +264,71 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
         f"({max((row[2] or 0) for row in r) if r else 0} ms avg).",
     ))
 
-    # 5. Top cited runbooks — trim full path to filename for readability
+    # 5. Top cited runbooks — union requester citations + IT Admin Slack citations.
+    #    Source column distinguishes the two audiences; restricted tier docs only appear
+    #    in the IT Admin Slack rows, making ACL differentiation visible.
     h, r = _query(conn, """
-        SELECT json_extract(c.value, '$.doc') AS Runbook,
-               json_extract(c.value, '$.tier') AS Tier,
-               COUNT(*)                        AS Times_cited
-        FROM audit_log, json_each(citations) AS c
-        WHERE json_extract(c.value, '$.doc') IS NOT NULL
-          AND json_extract(c.value, '$.doc') != ''
-        GROUP BY Runbook, Tier
+        SELECT Runbook, Tier, Source, SUM(cnt) AS Times_cited
+        FROM (
+            SELECT json_extract(c.value, '$.doc') AS Runbook,
+                   json_extract(c.value, '$.tier') AS Tier,
+                   'Requester'                     AS Source,
+                   1                               AS cnt
+            FROM audit_log, json_each(citations) AS c
+            WHERE json_extract(c.value, '$.doc') IS NOT NULL
+              AND json_extract(c.value, '$.doc') != ''
+
+            UNION ALL
+
+            SELECT json_extract(c.value, '$.doc') AS Runbook,
+                   json_extract(c.value, '$.tier') AS Tier,
+                   'IT Admin Slack'                AS Source,
+                   1                               AS cnt
+            FROM audit_log, json_each(it_admin_citations) AS c
+            WHERE it_admin_citations IS NOT NULL
+              AND json_type(it_admin_citations) = 'array'
+              AND json_extract(c.value, '$.doc') IS NOT NULL
+              AND json_extract(c.value, '$.doc') != ''
+        )
+        GROUP BY Runbook, Tier, Source
         ORDER BY Times_cited DESC
         LIMIT 10
     """)
     # Strip absolute runner path, keep just the filename
-    r = [(row[0].split("/")[-1] if row[0] else row[0], row[1], row[2]) for row in r]
+    r = [(row[0].split("/")[-1] if row[0] else row[0], row[1], row[2], row[3]) for row in r]
     parts.append(_section(
         "Top Cited Runbooks",
-        "Most frequently cited source documents across all runs in this window",
+        "Most frequently cited runbooks across all runs. `IT Admin Slack` rows include "
+        "restricted-tier docs that requesters never see — direct evidence of ACL differentiation.",
         h, r,
         f"**{r[0][0] if r else '—'}** is the most-cited runbook "
-        f"({r[0][2] if r else 0} citation(s)).",
+        f"({r[0][3] if r else 0} citation(s)).",
     ))
 
-    # 6. Recent runs — propose-stage only; execute records are covered by approval_outcomes
+    # 6. Recent runs — all stages; Stage column distinguishes propose vs execute so
+    #    execute records (no category/priority) are clearly readable, not confusing.
     h, r = _query(conn, """
-        SELECT timestamp            AS Time,
-               issue_number         AS Issue,
-               requester_role       AS Role,
-               triage_category      AS Category,
-               triage_priority      AS Priority,
-               execution_result     AS Result,
-               latency_ms           AS Latency_ms
-        FROM audit_log
-        WHERE triage_category != ''
-        ORDER BY timestamp DESC
+        SELECT a.timestamp                                                   AS Time,
+               a.issue_number                                                AS Issue,
+               CASE WHEN a.triage_category != '' THEN 'Propose' ELSE 'Execute' END AS Stage,
+               CASE WHEN a.triage_category != '' THEN a.requester_role
+                    ELSE a.approval_actor_role END                           AS Role,
+               COALESCE(
+                   NULLIF(a.triage_category, ''),
+                   (SELECT p.triage_category FROM audit_log p
+                    WHERE p.issue_number = a.issue_number
+                      AND p.triage_category != '' LIMIT 1),
+                   '—')                                                      AS Category,
+               COALESCE(
+                   NULLIF(a.triage_priority, ''),
+                   (SELECT p.triage_priority FROM audit_log p
+                    WHERE p.issue_number = a.issue_number
+                      AND p.triage_category != '' LIMIT 1),
+                   '—')                                                      AS Priority,
+               a.execution_result                                            AS Result,
+               a.latency_ms                                                  AS Latency_ms
+        FROM audit_log a
+        ORDER BY a.timestamp DESC
         LIMIT 10
     """)
     parts.append(_section(
