@@ -56,8 +56,8 @@ jobs:
             --log_dir /tmp/audit_logs \
             --window "${{ github.event.inputs.window || '7d' }}" \
             --out workflows/audit_rollup_report.md
-          # Also append to Job Summary so it's visible directly on this run's page
-          cat workflows/audit_rollup_report.md >> "$GITHUB_STEP_SUMMARY"
+          # Append to Job Summary (file always exists after the script runs)
+          [ -f workflows/audit_rollup_report.md ] && cat workflows/audit_rollup_report.md >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Upload rollup report artifact
         if: always()

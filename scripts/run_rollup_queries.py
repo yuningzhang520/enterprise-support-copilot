@@ -323,17 +323,19 @@ def main() -> int:
 
     report = build_report(log_dir, args.window)
 
-    if report is None:
-        msg = f"[rollup] No audit JSONL files found in {log_dir}. No report generated.\n"
-        print(msg)
-        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-        if summary_path:
-            with open(summary_path, "a", encoding="utf-8") as f:
-                f.write(f"## Helpdesk Bot — Audit Rollup\n\n_{msg.strip()}_\n")
-        return 0
-
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if report is None:
+        now_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        report = (
+            f"# Helpdesk Bot — Audit Rollup Report\n\n"
+            f"**Window:** `{args.window}` · **Generated:** {now_str}\n\n"
+            f"_No audit artifacts found in this window. "
+            f"Submit a GitHub issue to trigger the helpdesk workflow, then re-run this rollup._\n"
+        )
+        print(f"[rollup] No audit JSONL files found in {log_dir}; writing empty report.")
+
     out_path.write_text(report, encoding="utf-8")
     print(f"[rollup] Report written to {out_path}")
 

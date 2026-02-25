@@ -49,9 +49,13 @@ def _api_get(path: str, token: str) -> Any:
 
 def _download_bytes(url: str, token: str) -> bytes:
     """
-    Download a URL that may redirect to Azure Blob Storage.
-    Python's urllib strips the Authorization header on cross-origin redirects,
-    which is correct: Azure rejects requests with a Bearer token.
+    Download an artifact zip from GitHub's API, handling the Azure redirect correctly.
+
+    GitHub's artifact download endpoint returns a 302 redirect to Azure Blob Storage.
+    Python's urllib propagates ALL request headers (including Authorization) on redirect,
+    and Azure rejects the Bearer token with HTTP 401. We therefore handle the redirect
+    manually: disable auto-redirect to capture the Location header, then make a second
+    request to Azure with no auth header.
     """
     req = urllib.request.Request(
         url,
@@ -61,7 +65,27 @@ def _download_bytes(url: str, token: str) -> bytes:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    # Build an opener without HTTPRedirectHandler so the 302 surfaces as an HTTPError
+    # instead of being followed automatically (which would send auth to Azure).
+    opener = urllib.request.build_opener()
+    opener.handlers = [
+        h for h in opener.handlers
+        if not isinstance(h, urllib.request.HTTPRedirectHandler)
+    ]
+
+    azure_url = ""
+    try:
+        with opener.open(req, timeout=30) as resp:
+            return resp.read()  # Direct 200 — unlikely for artifact downloads
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (301, 302, 303, 307, 308):
+            raise
+        azure_url = exc.headers.get("Location", "")
+        if not azure_url:
+            raise RuntimeError(f"Redirect {exc.code} but no Location header") from exc
+
+    # Download from Azure Blob Storage without the Authorization header
+    with urllib.request.urlopen(urllib.request.Request(azure_url), timeout=120) as resp:
         return resp.read()
 
 
