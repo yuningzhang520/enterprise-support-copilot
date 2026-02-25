@@ -903,7 +903,7 @@ def _write_audit_and_maybe_github(
                                             it_admin_info["allowed_tiers"]
                                         )
                                 audit_record["it_admin_citations"] = [
-                                    {"doc": info.get("doc_path", ""), "tier": info.get("tier", "")}
+                                    {"doc": info.get("doc_name", ""), "tier": info.get("tier", "")}
                                     for info in admin_source_map.values()
                                 ]
                             else:
