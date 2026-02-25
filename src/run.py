@@ -634,9 +634,10 @@ def _run_execute_stage(
     by_github_username: Dict,
     directory: Dict,
 ) -> Dict[str, Any]:
+    import time as _time
     from . import github_bot
     audit_record = {
-        "timestamp": "",
+        "timestamp": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
         "repo": str(args.repo),
         "issue_number": int(args.issue_number),
         "requester_user_id": str(args.user_id or ""),

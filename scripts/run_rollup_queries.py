@@ -325,7 +325,10 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
                     WHERE p.issue_number = a.issue_number
                       AND p.triage_category != '' LIMIT 1),
                    '—')                                                      AS Priority,
-               a.execution_result                                            AS Result,
+               CASE a.execution_result
+                   WHEN 'success' THEN 'approved & executed'
+                   ELSE a.execution_result
+               END                                                           AS Result,
                a.latency_ms                                                  AS Latency_ms
         FROM audit_log a
         ORDER BY a.timestamp DESC
