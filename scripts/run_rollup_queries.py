@@ -227,8 +227,8 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
 
         ORDER BY Perspective, With_Restricted_Access DESC
     """)
-    requester_restricted = sum(row[3] for row in r if row[0] == "Requester")
-    admin_restricted = sum(row[3] for row in r if row[0] != "Requester")
+    requester_restricted = sum((row[3] or 0) for row in r if row[0] == "Requester")
+    admin_restricted = sum((row[3] or 0) for row in r if row[0] != "Requester")
     parts.append(_section(
         "ACL Enforcement — Two-Sided View",
         "Requesters receive only their ACL-allowed tiers. For L2 tickets, IT Admin Slack notifications "
