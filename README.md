@@ -167,7 +167,7 @@ GitHub Issue
 | **Rendering** | GitHub comment formatter, plan parser for execute stage | `src/rendering.py` → `_render_github_plan_comment`, `_find_latest_proposed_plan_and_approve` |
 | **GitHub client** | Post/edit comments, add labels, get issue, verify approver | `src/github_bot.py` |
 | **Slack notifier** | Queue + urgent message formatters, webhook poster (stdlib urllib) | `src/slack_bot.py` → `notify_queue`, `notify_urgent` |
-| **Audit logger** | Append-only JSONL; one record per run | `src/audit.py` → `append_jsonl` |
+| **Audit logger** | Configurable backend (SQLite default, JSONL fallback); one record per run | `src/audit.py` → `append_record` |
 | **Orchestrator** | Argparse entry point, stage routing, IT Admin pre-embed for Slack | `src/run.py` → `main`, `_write_audit_and_maybe_github`, `_run_execute_stage` |
 
 ---
@@ -280,6 +280,47 @@ python scripts/eval_retrieval.py
 --llm_propose        Use gpt-4o-mini for comment summary
 --github_stage  propose | execute  (default: propose)
 ```
+
+---
+
+## Governance & Observability
+
+Every workflow run produces two layers of audit output — no external database required.
+
+### Per-run summary (every issue submission)
+
+Each `helpdesk_propose` and `helpdesk_execute` run writes a structured JSONL audit record (`AUDIT_BACKEND=jsonl`) and uploads it as a uniquely-named GitHub Actions artifact (`audit-{run_id}`). A Markdown summary is also rendered directly on the Actions run page (Job Summary) showing:
+
+| Field | Example |
+|---|---|
+| Requester role | `IT Admin` |
+| Triage category / priority | `Access / High` |
+| ACL tiers accessed | `public, restricted ⚠️` |
+| Execution result | `⏳ pending approval` |
+| Retrieval confidence | `0.821` |
+
+The ⚠️ flag on restricted-tier access is the single clearest proof of ACL enforcement working.
+
+### Admin rollup (aggregated metrics across runs)
+
+A separate `Audit Rollup` workflow ([`.github/workflows/audit_rollup.yml`](.github/workflows/audit_rollup.yml)) can be triggered manually (`Actions → Audit Rollup → Run workflow`) or runs daily at 08:00 UTC. It:
+
+1. Downloads audit artifacts from recent successful helpdesk runs via the GitHub REST API
+2. Merges all JSONL records into a temporary in-memory SQLite database (WAL mode, indexed)
+3. Runs six SQL analytics queries and renders results as a Markdown report
+
+**Available queries:**
+
+| Query | What it shows |
+|---|---|
+| Volume by role | Ticket distribution across Employee / Engineer / IT Admin |
+| Approval outcomes | L2 approved vs rejected counts |
+| ACL enforcement | Which roles accessed restricted-tier documents |
+| Latency & cost by category | Avg/max pipeline latency and LLM cost per triage type |
+| Top cited runbooks | Most frequently retrieved source documents |
+| Recent runs | Last 10 executions with role, category, result |
+
+The report is rendered on the rollup run's Job Summary page and also uploaded as a downloadable artifact (`audit-rollup-{run_id}`). No data is committed back to the repo.
 
 ---
 

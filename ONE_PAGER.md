@@ -38,7 +38,7 @@ An enterprise IT helpdesk bot that runs on GitHub Issues: it triages incoming ti
 
 9. **Approval gate.** When a user comments `APPROVE`, the execute workflow validates their role against the directory. An Employee approval of an L2 ticket is rejected with an explanatory comment. Only a verified IT Admin unlocks execution. Execution is limited to an allowlist: `add_labels`, `add_assignees`. [code: `src/run.py#_run_execute_stage`, `src/github_bot.py#add_labels`]
 
-10. **Slack notifications + audit.** On execution: `#it-helpdesk-queue` receives a summary for every ticket; `#it-helpdesk-urgent` receives IT Admin next steps (usually with restricted source citations) for High/Critical issues. Every run writes an append-only JSONL record. [code: `src/slack_bot.py#notify_queue`, `src/slack_bot.py#notify_urgent`, `src/audit.py#append_jsonl`]
+10. **Slack notifications + audit.** On execution: `#it-helpdesk-queue` receives a summary for every ticket; `#it-helpdesk-urgent` receives IT Admin next steps (usually with restricted source citations) for High/Critical issues. Every run writes an audit record (SQLite default, JSONL in CI). [code: `src/slack_bot.py#notify_queue`, `src/slack_bot.py#notify_urgent`, `src/audit.py#append_record`]
 
 ---
 
