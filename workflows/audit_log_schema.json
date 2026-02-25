@@ -143,6 +143,11 @@
         "type": ["number", "null"],
         "minimum": 0,
         "description": "Estimated API cost in USD (0 or null for mock mode)"
+      },
+      "it_admin_allowed_tiers": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "ACL tiers of the first IT Admin in the directory, recorded on L2 propose records when the hidden Slack embed ran successfully. Used by the rollup ACL query to show that IT Admin Slack notifications included restricted-tier runbooks the requester never saw."
       }
     }
   }

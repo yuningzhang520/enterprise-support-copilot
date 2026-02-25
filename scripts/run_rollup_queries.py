@@ -2,8 +2,8 @@
 """
 Merge per-run JSONL audit files into a temporary SQLite DB and run analytics queries.
 
-Produces a Markdown report written to --out (and appended to $GITHUB_STEP_SUMMARY
-when running inside GitHub Actions).
+Produces a Markdown report written to --out.
+The calling workflow is responsible for appending it to $GITHUB_STEP_SUMMARY.
 
 Usage:
   python scripts/run_rollup_queries.py \
@@ -18,10 +18,9 @@ JSON TEXT and queried with SQLite's json_each() / json_extract().
 
 import argparse
 import json
-import os
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -50,7 +49,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     citations               TEXT,
     executed_actions        TEXT,
     proposed_actions_struct TEXT,
-    triage                  TEXT
+    triage                  TEXT,
+    it_admin_allowed_tiers  TEXT
 );
 """
 
@@ -84,8 +84,8 @@ def _build_db(jsonl_files: List[Path]) -> sqlite3.Connection:
                     approval_status, approval_actor_login, approval_actor_role,
                     execution_result, latency_ms, estimated_cost,
                     allowed_tiers, citations, executed_actions,
-                    proposed_actions_struct, triage
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    proposed_actions_struct, triage, it_admin_allowed_tiers
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     rec.get("timestamp", ""),
@@ -107,6 +107,7 @@ def _build_db(jsonl_files: List[Path]) -> sqlite3.Connection:
                     json.dumps(rec.get("executed_actions") or []),
                     json.dumps(rec.get("proposed_actions_struct") or {}),
                     json.dumps(triage),
+                    json.dumps(rec["it_admin_allowed_tiers"]) if rec.get("it_admin_allowed_tiers") is not None else None,
                 ),
             )
             inserted += 1
@@ -158,12 +159,13 @@ def _section(title: str, description: str, headers: List[str], rows: List[tuple]
 def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -> str:
     parts: List[str] = []
 
-    # 1. volume_by_role
+    # 1. volume_by_role — propose-stage records only (triage_category != '' excludes execute records)
     h, r = _query(conn, """
         SELECT requester_role      AS Role,
                COUNT(*)            AS Tickets,
                ROUND(100.0 * COUNT(*) / MAX(1, SUM(COUNT(*)) OVER ()), 1) AS Pct
         FROM audit_log
+        WHERE triage_category != ''
         GROUP BY requester_role
         ORDER BY Tickets DESC
     """)
@@ -192,29 +194,51 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
         else "No L2 approval decisions recorded in this window.",
     ))
 
-    # 3. ACL access by role — shows which roles accessed restricted-tier documents
+    # 3. ACL enforcement — two-sided view: what the requester saw vs what IT Admin's Slack received.
+    #    it_admin_allowed_tiers is set on L2 propose records when the hidden embed ran successfully
+    #    (Option B: recorded in audit during the propose stage IT Admin pipeline re-run).
     h, r = _query(conn, """
-        SELECT requester_role                    AS Role,
-               COUNT(*)                          AS Requests_with_restricted_docs
+        SELECT
+            'Requester'                                          AS Perspective,
+            requester_role                                       AS Role,
+            COUNT(*)                                             AS Tickets,
+            SUM(CASE WHEN EXISTS (
+                    SELECT 1 FROM json_each(allowed_tiers) WHERE value = 'restricted'
+                ) THEN 1 ELSE 0 END)                            AS With_Restricted_Access
         FROM audit_log
-        WHERE json_type(allowed_tiers) = 'array'
-          AND EXISTS (
-            SELECT 1 FROM json_each(allowed_tiers)
-            WHERE value = 'restricted'
-          )
+        WHERE triage_category != ''
         GROUP BY requester_role
-        ORDER BY Requests_with_restricted_docs DESC
+
+        UNION ALL
+
+        SELECT
+            'Approver (Slack, L2 only)'                          AS Perspective,
+            'IT Admin'                                           AS Role,
+            COUNT(*)                                             AS Tickets,
+            SUM(CASE WHEN it_admin_allowed_tiers IS NOT NULL
+                      AND json_type(it_admin_allowed_tiers) = 'array'
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(it_admin_allowed_tiers)
+                          WHERE value = 'restricted'
+                      ) THEN 1 ELSE 0 END)                      AS With_Restricted_Access
+        FROM audit_log
+        WHERE triage_category != ''
+          AND it_admin_allowed_tiers IS NOT NULL
+
+        ORDER BY Perspective, With_Restricted_Access DESC
     """)
-    acl_roles = ", ".join(row[0] for row in r) if r else "none"
+    requester_restricted = sum(row[3] for row in r if row[0] == "Requester")
+    admin_restricted = sum(row[3] for row in r if row[0] != "Requester")
     parts.append(_section(
-        "ACL Enforcement — Restricted-Tier Access",
-        "Only roles with `restricted` in allowed_tiers can see restricted runbooks (ACL enforced pre-retrieval)",
+        "ACL Enforcement — Two-Sided View",
+        "Requesters receive only their ACL-allowed tiers. For L2 tickets, IT Admin Slack notifications "
+        "use IT Admin's tiers — which include `restricted` runbooks the requester never saw.",
         h, r,
-        f"Restricted-tier docs accessed by: **{acl_roles}**. "
-        "All other roles received public-only content.",
+        f"Requesters accessed restricted docs in **{requester_restricted}** ticket(s). "
+        f"IT Admin Slack notifications included restricted-tier runbooks for **{admin_restricted}** L2 ticket(s).",
     ))
 
-    # 4. Latency stats by triage category (avg + max; SQLite has no native PERCENTILE)
+    # 4. Latency stats — propose-stage only (execute records have no triage category)
     h, r = _query(conn, """
         SELECT triage_category              AS Category,
                COUNT(*)                    AS Runs,
@@ -222,6 +246,7 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
                MAX(latency_ms)             AS Max_ms,
                ROUND(SUM(COALESCE(estimated_cost, 0)), 5) AS Total_cost_USD
         FROM audit_log
+        WHERE triage_category != ''
         GROUP BY triage_category
         ORDER BY Avg_ms DESC
     """)
@@ -234,7 +259,7 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
         f"({max((row[2] or 0) for row in r) if r else 0} ms avg).",
     ))
 
-    # 5. Top cited runbooks (json_each over citations array)
+    # 5. Top cited runbooks — trim full path to filename for readability
     h, r = _query(conn, """
         SELECT json_extract(c.value, '$.doc') AS Runbook,
                json_extract(c.value, '$.tier') AS Tier,
@@ -246,15 +271,17 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
         ORDER BY Times_cited DESC
         LIMIT 10
     """)
+    # Strip absolute runner path, keep just the filename
+    r = [(row[0].split("/")[-1] if row[0] else row[0], row[1], row[2]) for row in r]
     parts.append(_section(
         "Top Cited Runbooks",
         "Most frequently cited source documents across all runs in this window",
         h, r,
-        f"**{r[0][0].split('/')[-1] if r else '—'}** is the most-cited runbook "
+        f"**{r[0][0] if r else '—'}** is the most-cited runbook "
         f"({r[0][2] if r else 0} citation(s)).",
     ))
 
-    # 6. Recent runs
+    # 6. Recent runs — propose-stage only; execute records are covered by approval_outcomes
     h, r = _query(conn, """
         SELECT timestamp            AS Time,
                issue_number         AS Issue,
@@ -264,6 +291,7 @@ def run_all_queries(conn: sqlite3.Connection, window: str, total_records: int) -
                execution_result     AS Result,
                latency_ms           AS Latency_ms
         FROM audit_log
+        WHERE triage_category != ''
         ORDER BY timestamp DESC
         LIMIT 10
     """)
@@ -338,12 +366,6 @@ def main() -> int:
 
     out_path.write_text(report, encoding="utf-8")
     print(f"[rollup] Report written to {out_path}")
-
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary_path:
-        with open(summary_path, "a", encoding="utf-8") as f:
-            f.write(report)
-
     return 0
 
 

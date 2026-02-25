@@ -891,6 +891,16 @@ def _write_audit_and_maybe_github(
                                     plan_body + f"\n\n<!-- IT_ADMIN_STEPS:{hidden} -->",
                                 )
                                 audit_record["it_admin_embed"] = "success"
+                                # Record IT Admin's allowed_tiers so the rollup ACL query
+                                # can show that restricted runbooks reached IT Admin via Slack,
+                                # even though the requester only saw public-tier content.
+                                it_admin_id = _find_it_admin_user_id(directory)
+                                if it_admin_id:
+                                    it_admin_info = resolve_user(it_admin_id, directory)
+                                    if it_admin_info:
+                                        audit_record["it_admin_allowed_tiers"] = list(
+                                            it_admin_info["allowed_tiers"]
+                                        )
                             else:
                                 audit_record["it_admin_embed"] = "empty_steps"
                         except Exception as embed_err:
