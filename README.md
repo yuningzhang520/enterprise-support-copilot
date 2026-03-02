@@ -185,7 +185,7 @@ python3 scripts/eval_retrieval.py
 # → workflows/eval_retrieval_report.md
 ```
 
-<details> 
+<details>
 <summary><b>Golden set schema (29 cases)</b></summary>
 **29 test cases** in `golden_set/golden_set.jsonl`. Each case specifies:
 
@@ -216,7 +216,8 @@ Cases include cross-role ACL pairs: the same issue run as Employee (must not cit
 │   │   └── it-helpdesk-request.yml   # Structured issue form (Request Type, Urgency, System, ...)
 │   └── workflows/
 │       ├── helpdesk_propose.yml       # Triggers on issue opened/edited/reopened
-│       └── helpdesk_execute.yml       # Triggers on "APPROVE" comment
+│       ├── helpdesk_execute.yml       # Triggers on "APPROVE" comment
+│       └── audit_rollup.yml           # Manual/scheduled audit analytics rollup
 │
 ├── docs/                              # Knowledge base (runbooks)
 │   ├── public/                        # 5 runbooks — all users
@@ -229,6 +230,10 @@ Cases include cross-role ACL pairs: the same issue run as Employee (must not cit
 ├── scripts/
 │   ├── eval_policy.py                 # Alias for src.eval
 │   ├── eval_retrieval.py              # Retrieval quality evaluation
+│   ├── query_audit.py                 # Local SQLite audit log queries (8 canned queries)
+│   ├── rollup_download_artifacts.py   # Downloads per-run audit artifacts via GitHub REST API
+│   ├── run_rollup_queries.py          # Merges artifacts into SQLite, runs analytics, renders report
+│   ├── write_step_summary.py          # Generates per-run Markdown summary for GitHub Actions Job Summary
 │   ├── self_check.py                  # Import/smoke check
 │   └── smoke_retriever.sh             # Quick CLI smoke test
 │
@@ -241,7 +246,7 @@ Cases include cross-role ACL pairs: the same issue run as Employee (must not cit
 │   ├── rendering.py                   # GitHub comment formatting
 │   ├── github_bot.py                  # GitHub API client (stdlib urllib only)
 │   ├── slack_bot.py                   # Slack webhook client (stdlib urllib only)
-│   ├── audit.py                       # Append-only JSONL audit logger
+│   ├── audit.py                       # Configurable audit backend (SQLite default, JSONL fallback)
 │   ├── eval.py                        # Golden set evaluation harness
 │   └── text_utils.py                  # Keyword scoring, hybrid blending
 │
@@ -251,11 +256,15 @@ Cases include cross-role ACL pairs: the same issue run as Employee (must not cit
 │   ├── test_proposal_guard.py
 │   └── test_retrieval.py
 │
+├── docs/
+│   └── workflows/
+│       └── approval_gate.md           # Approval workflow spec (human-readable)
+│
 ├── workflows/
 │   ├── directory.csv                  # User → role + allowed tiers (source of truth)
 │   ├── acl_policy.md                  # ACL policy spec (roles, tiers, enforcement rules)
-│   ├── approval_gate.md               # Approval workflow spec
 │   ├── audit_log.jsonl                # Runtime audit log (append-only)
+│   ├── audit_log.db                   # Runtime audit log (SQLite)
 │   ├── audit_log_schema.json          # Audit record schema
 │   └── vector_index_*.npz / *.json   # Pre-built vector indexes (per tier combination)
 │
@@ -288,7 +297,7 @@ Cases include cross-role ACL pairs: the same issue run as Employee (must not cit
 --github_stage      propose | execute (GitHub mode)
 ```
 
-<details> 
+<details>
 <summary><b>Advanced retrieval flags</b></summary>
 
 ```text
@@ -296,7 +305,7 @@ Cases include cross-role ACL pairs: the same issue run as Employee (must not cit
 --hybrid_alpha  0.0–1.0  (default: 0.4)
 --top_k         Retrieved sections per query (default: 5)
 ```
-</details> 
+</details>
 
 ---
 
@@ -346,6 +355,7 @@ A separate `Audit Rollup` workflow ([`.github/workflows/audit_rollup.yml`](.gith
 The report is rendered on the rollup run's Job Summary page and also uploaded as a downloadable artifact (`audit-rollup-{run_id}`). No data is committed back to the repo.
 
 </details>
+
 ---
 
 ## Limitations (demo scope)
