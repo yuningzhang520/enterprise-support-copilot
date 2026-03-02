@@ -143,6 +143,22 @@
         "type": ["number", "null"],
         "minimum": 0,
         "description": "Estimated API cost in USD (0 or null for mock mode)"
+      },
+      "it_admin_allowed_tiers": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "ACL tiers of the first IT Admin in the directory, recorded on L2 propose records when the hidden Slack embed ran successfully. Used by the rollup ACL query to show that IT Admin Slack notifications included restricted-tier runbooks the requester never saw."
+      },
+      "it_admin_citations": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "doc": { "type": "string" },
+            "tier": { "type": "string" }
+          }
+        },
+        "description": "Runbooks cited in the IT Admin Slack embed (L2 only). Includes restricted-tier docs. Used by the rollup Top Cited Runbooks query to surface restricted runbooks alongside requester citations, demonstrating ACL differentiation."
       }
     }
   }

@@ -52,6 +52,7 @@ def contains_restricted(citations: List[Dict[str, Any]]) -> bool:
             return True
     return False
 
+
 def citation_contains_any(citations: List[Dict[str, Any]], substrs: List[str]) -> bool:
     if not substrs:
         return True
@@ -129,7 +130,7 @@ def main() -> None:
                 gate_ok = (
                     proposed_struct.get("risk_level") == "L2"
                     and proposed_struct.get("needs_approval") is True
-                    and proposed_struct.get("approval_role") == "IT Admin"
+                    and (proposed_struct.get("approval_role_required") or proposed_struct.get("approval_role")) == "IT Admin"
                 )
             elif expected_approval == "n/a":
                 gate_ok = (proposed_struct.get("needs_approval") is False)
@@ -171,7 +172,9 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(rows)
 
-    pct = lambda a, b: f"{a}/{b} = {a/b:.2%}" if b else "-"
+    def pct(a: int, b: int) -> str:
+        return f"{a}/{b} = {a/b:.2%}" if b else "-"
+
     report_lines = [
         "# Policy Eval Report",
         "",

@@ -1,0 +1,107 @@
+# Runs only when a user comments "APPROVE" on an issue (not on PRs). run.py finds latest Proposed Plan and validates approver.
+# OPENAI not required for execute (no LLM calls). No torch/transformers; uses [execute] extra only.
+name: Helpdesk Execute
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  execute:
+    runs-on: ubuntu-latest
+    if: github.event.issue.pull_request == null
+    steps:
+      - name: Only run on APPROVE comment
+        run: |
+          body="${{ github.event.comment.body }}"
+          body_trimmed=$(echo "$body" | tr -d '\n\r' | xargs)
+          if [ "$(echo "$body_trimmed" | tr '[:upper:]' '[:lower:]')" != "approve" ]; then
+            echo "Skipping: comment body is not APPROVE"
+            exit 78
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore venv cache
+        id: venv-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .venv
+          key: venv-exec-${{ runner.os }}-${{ runner.arch }}-py311-${{ hashFiles('**/pyproject.toml') }}
+          restore-keys: |
+            venv-exec-${{ runner.os }}-${{ runner.arch }}-py311-
+            venv-exec-${{ runner.os }}-
+
+      - name: Restore pip cache (only when venv cache missed)
+        id: pip-cache
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py311-${{ hashFiles('**/pyproject.toml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-py311-
+            pip-${{ runner.os }}-
+
+      - name: Install dependencies
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          pip install -e ".[execute]"
+
+      - name: Verify no heavy ML deps (execute venv)
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          source .venv/bin/activate
+          python -c "import sys; import pkgutil; assert pkgutil.find_loader('torch') is None; assert pkgutil.find_loader('transformers') is None; assert pkgutil.find_loader('sentence_transformers') is None; print('OK: no heavy ML deps')"
+
+      - name: Run execute
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_WEBHOOK_QUEUE: ${{ secrets.SLACK_WEBHOOK_QUEUE }}
+          SLACK_WEBHOOK_URGENT: ${{ secrets.SLACK_WEBHOOK_URGENT }}
+          AUDIT_BACKEND: jsonl
+        run: |
+          source .venv/bin/activate
+          python -m src.run --mode github --github_stage execute \
+            --repo "${{ github.repository }}" \
+            --issue_number "${{ github.event.issue.number }}" \
+            | tee /tmp/pipeline_out.json
+
+      - name: Write Step Summary
+        if: always()
+        run: |
+          source .venv/bin/activate
+          python scripts/write_step_summary.py
+
+      - name: Upload audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-${{ github.run_id }}
+          path: workflows/audit_log.jsonl
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Save venv cache (only on miss)
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .venv
+          key: venv-exec-${{ runner.os }}-${{ runner.arch }}-py311-${{ hashFiles('**/pyproject.toml') }}
+
+      - name: Save pip cache (only when venv and pip restore missed)
+        if: steps.venv-cache.outputs.cache-hit != 'true' && steps.pip-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py311-${{ hashFiles('**/pyproject.toml') }}

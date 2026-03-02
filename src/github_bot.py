@@ -53,6 +53,7 @@ def _req_list(method: str, url: str, timeout: float = 30) -> List[Dict[str, Any]
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else []
 
+
 def get_issue(repo: str, issue_number: int) -> Dict[str, Any]:
     """
     Get a GitHub issue. Returns {title, body, ...}.
@@ -67,9 +68,12 @@ def get_issue(repo: str, issue_number: int) -> Dict[str, Any]:
 
 def list_comments(repo: str, issue_number: int) -> List[Dict[str, Any]]:
     """
-    List comments on an issue. Returns list of {login, body, created_at}.
+    List comments on an issue, sorted ascending by creation time.
+    Returns list of {id, login, user: {login}, body, created_at}; login and body are always str.
+    run.py relies on this order and shape for plan/approve detection.
+    MVP: per_page=100; issues with more than 100 comments are not paginated (explicit limitation).
     """
-    url = f"{_base_url(repo)}/issues/{issue_number}/comments"
+    url = f"{_base_url(repo)}/issues/{issue_number}/comments?sort=created&direction=asc&per_page=100"
     try:
         rows = _req_list("GET", url)
     except urllib.error.HTTPError as e:
@@ -78,12 +82,16 @@ def list_comments(repo: str, issue_number: int) -> List[Dict[str, Any]]:
     out = []
     for r in rows:
         user = r.get("user") or {}
+        login = str(user.get("login") or r.get("login") or "")
         out.append({
-            "login": user.get("login", ""),
-            "body": r.get("body", ""),
-            "created_at": r.get("created_at", ""),
+            "id": r.get("id"),
+            "login": login,
+            "user": {"login": login},
+            "body": str(r.get("body") or ""),
+            "created_at": str(r.get("created_at") or ""),
         })
     return out
+
 
 
 def post_comment(repo: str, issue_number: int, body: str) -> Dict[str, Any]:
@@ -95,12 +103,20 @@ def post_comment(repo: str, issue_number: int, body: str) -> Dict[str, Any]:
         err = e.read().decode("utf-8", errors="ignore")
         raise RuntimeError(f"GitHub API post_comment failed {e.code}: {err}") from e
 
+
+def edit_comment(repo: str, comment_id: int, body: str) -> None:
+    """Edit (PATCH) an existing issue comment by its comment_id. Allowlisted."""
+    url = f"{_base_url(repo)}/issues/comments/{comment_id}"
+    try:
+        _req("PATCH", url, data={"body": body})
+    except urllib.error.HTTPError as e:
+        err = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"GitHub API edit_comment failed {e.code}: {err}") from e
+
+
 def get_issue_labels(repo: str, issue_number: int) -> List[str]:
-    url = f"{_base_url(repo)}/issues/{issue_number}"
-    headers = _auth_headers()
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        issue = json.loads(resp.read().decode("utf-8"))
+    """Return the list of label names on an issue."""
+    issue = get_issue(repo, issue_number)
     return [lb.get("name") for lb in issue.get("labels", []) if lb.get("name")]
 
 def add_labels(
