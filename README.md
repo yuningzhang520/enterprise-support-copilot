@@ -1,14 +1,20 @@
-# ACL-RAG IT Helpdesk Copilot
+# Enterprise Support Copilot
 
-**An enterprise-grade IT helpdesk bot that proposes and executes ticket resolution steps — grounded in access-controlled runbooks, gated by approval policy, and fully auditable.**
+**Turns IT tickets into resolution guidance grounded in an internal knowledge base, using multi-step workflow orchestration to reduce back-and-forth. Designed for enterprise safety and governance.**
+
+▶️ **Demo video (3:30):** https://youtu.be/s48JH07sqMo
+
+[![Demo video](assets/demo_thumb.png)](https://youtu.be/s48JH07sqMo)
+
+<img src="assets/system_workflow.png" alt="System's Workflow" width="850">
 
 ---
 
 ## What It Does
 
-- **Triages** incoming GitHub Issues using a deterministic policy: classifies category (VPN, Access, MFA, Onboarding), assigns priority, and decides whether the ticket is L1 (auto-execute) or L2 (requires IT Admin approval).
+- **Triages** incoming GitHub Issues based on policy: classifies category, assigns priority, and decides whether the ticket is low-risk L1 (auto-execute) or high-risk L2 (requires IT Admin approval).
 - **Proposes** next steps via hybrid RAG (keyword + vector), retrieving only from the document tiers the requester is authorized to see. Every step is backed by a citation.
-- **Executes** approved actions (label updates, assignments) and notifies IT support via Slack — queue alert for all tickets, detailed urgent alert for High/Critical issues.
+- **Executes** approved actions (label updates, assignments) and notifies IT support via Slack: queue alert for all tickets, detailed urgent alert for High/Critical issues.
 
 ---
 
@@ -18,61 +24,44 @@ Three constraints that enterprise production systems can't skip:
 
 | Constraint | How it's enforced here |
 |---|---|
-| **Data safety** | ACL filtering runs *before* retrieval. Restricted runbooks never appear in an Employee's context window. |
-| **Trust & auditability** | Every answer cites the runbook section it came from. Every run writes an append-only audit record. |
-| **Approval-gated execution** | L2 tickets (e.g. access requests) are locked at `status:pending-approval`. Only a verified IT Admin role can unlock execution. |
+| **Data safety** | Access control before retrieval (ACL-aware RAG). |
+| **Trust & auditability** | Section-level citations + per-run audit log. |
+| **Governance** | Approval-gated execution (propose → approve → execute) for L2/high-risk tickets. |
 
 ---
 
 ## Quickstart
 
+> The CLI uses the same **structured language** as the GitHub Issue intake form (e.g., `Request Type`, `Urgency`, `Error`, `Duration`). This mirrors how tickets are submitted in production support workflows.
+
 ### Install
 
 ```bash
-# CLI-only (keyword retrieval, no ML deps)
-pip install -e .
-
-# With hybrid retrieval (vector + keyword)
-pip install -e ".[vector]"
+python3 -m pip install -e ".[vector]"   # hybrid retrieval (vector + keyword)
+export OPENAI_API_KEY=...              # optional (enables LLM synthesis)
 ```
 
-Requires Python ≥ 3.10. Set `OPENAI_API_KEY` to enable LLM synthesis (optional — deterministic fallback works without it).
+Python ≥ 3.10 required. To run without an LLM, omit --llm_intermediate --llm_propose.
 
-### Run: Employee asking about a VPN issue
+### Run: Employee asking about access request issue.
 
 ```bash
-python -m src.run \
-  --mode cli \
-  --user_id u001 \
-  --issue "VPN authentication failed right after I enter my password." \
-  --retriever hybrid --hybrid_alpha 0.4 --top_k 6 \
+python3 -m src.run --mode cli --user_id u001 \
+  --issue "Access request: Please grant 7-day READ access to Google Drive Shared Drive 'Tech-Industry-Client-Enablement' folder 'Q1_Client_Deck' for a client presentation. Urgency: High. Current error: Access denied." \
   --llm_intermediate --llm_propose
 ```
 
-**Expected output (abbreviated):**
-```json
-{
-  "answer": "Next steps:\n- Confirm SSO sign-in; check VPN admin console for account status (S1)\n- Sign out of VPN client; restart VPN client service (S2)\n- Disconnect, then reconnect (S3)",
-  "citations": [
-    {"doc": "docs/internal/rb-001-vpn-troubleshooting.md", "section": "Step 2: Authentication and account status checks", "tier": "internal"},
-    {"doc": "docs/public/rb-003-vpn-basics-how-to-connect.md", "section": "Step 2: Sign in to VPN and retry", "tier": "public"}
-  ],
-  "retrieval_confidence": 0.80
-}
-```
+Expected: allowed_tiers = public, internal and citations contain **no** restricted.
 
 ### Run: IT Admin on the same issue
 
 ```bash
-python -m src.run \
-  --mode cli \
-  --user_id u005 \
-  --issue "VPN authentication failed right after I enter my password." \
-  --retriever hybrid --hybrid_alpha 0.4 --top_k 6 \
+python3 -m src.run --mode cli --user_id u005 \
+  --issue "Access request: Please grant 7-day READ access to Google Drive Shared Drive 'Tech-Industry-Client-Enablement' folder 'Q1_Client_Deck' for a client presentation. Urgency: High. Current error: Access denied." \
   --llm_intermediate --llm_propose
 ```
 
-Same issue text, different user → additional `restricted` runbook sections appear in citations.
+Expected: allowed_tiers includes restricted and citations may include tier: restricted (policy/procedure).
 
 ---
 
@@ -110,6 +99,12 @@ Restricted content is **filtered before retrieval**, not filtered after. The mod
 
 ## Architecture
 
+High-level: GitHub Issue → **Propose** (ACL filter → hybrid retrieval → cited steps → triage L1/L2)  
+→ (L2) **Approval gate** (`APPROVE` by IT Admin) → **Execute** (labels + optional Slack) → **Audit log** (per-run record)
+
+
+<details>
+<summary><b>Details: workflow stages + component map</b></summary>
 ```
 GitHub Issue
      │
@@ -169,17 +164,29 @@ GitHub Issue
 | **Slack notifier** | Queue + urgent message formatters, webhook poster (stdlib urllib) | `src/slack_bot.py` → `notify_queue`, `notify_urgent` |
 | **Audit logger** | Configurable backend (SQLite default, JSONL fallback); one record per run | `src/audit.py` → `append_record` |
 | **Orchestrator** | Argparse entry point, stage routing, IT Admin pre-embed for Slack | `src/run.py` → `main`, `_write_audit_and_maybe_github`, `_run_execute_stage` |
+</details>
 
 ---
 
 ## Evaluation
 
+Golden-set regression tests validate **triage**, **approval gating (L1/L2)**, and **ACL enforcement** (unauthorized users must not cite `restricted`).
+
 ```bash
-python -m src.eval
+python3 -m src.eval
 # → workflows/eval_policy_results.csv
 # → workflows/eval_policy_report.md
 ```
 
+(Optional) Retrieval quality is evaluated separately:
+```bash
+python3 scripts/eval_retrieval.py
+# → workflows/eval_retrieval_results.csv
+# → workflows/eval_retrieval_report.md
+```
+
+<details> 
+<summary><b>Golden set schema (29 cases)</b></summary>
 **29 test cases** in `golden_set/golden_set.jsonl`. Each case specifies:
 
 | Field | What it checks |
@@ -192,16 +199,15 @@ python -m src.eval
 
 Cases include cross-role ACL pairs: the same issue run as Employee (must not cite restricted) and as IT Admin (must cite restricted). Any restricted citation for an unauthorized user is a test failure.
 
-Retrieval quality is evaluated separately:
-```bash
-python scripts/eval_retrieval.py
-# → workflows/eval_retrieval_results.csv
-# → workflows/eval_retrieval_report.md
-```
+</details>
+
 
 ---
 
-## Repo Layout
+## Repo layout
+
+<details>
+<summary><b>Directory structure</b></summary>
 
 ```
 .
@@ -255,35 +261,52 @@ python scripts/eval_retrieval.py
 │
 └── pyproject.toml                     # deps: base (no ML), [vector] adds sentence-transformers
 ```
+</details>
 
 ---
 
 ## Configuration
 
+### Environment variables
+
 | Env var | Required | Purpose |
 |---|---|---|
-| `GITHUB_TOKEN` | Yes (GitHub mode) | Post comments, add labels |
-| `OPENAI_API_KEY` | No | Enables LLM synthesis; deterministic fallback used when absent |
+| `OPENAI_API_KEY` | No | Enables LLM synthesis (`--llm_intermediate`, `--llm_propose`) |
+| `GITHUB_TOKEN` | Yes (GitHub mode) | Post comments and apply labels in GitHub Issues mode |
+| `SLACK_WEBHOOK_QUEUE` | No | Slack queue notifications (optional) |
+| `SLACK_WEBHOOK_URGENT` | No | Slack urgent notifications for High/Critical (optional) |
 | `OPENAI_MODEL` | No | Defaults to `gpt-4o-mini` |
-| `SLACK_WEBHOOK_QUEUE` | No | Slack `#it-helpdesk-queue` notifications |
-| `SLACK_WEBHOOK_URGENT` | No | Slack `#it-helpdesk-urgent` (High/Critical issues only) |
 
-**Key CLI flags:**
+### CLI flags (common)
 
+```text
+--mode              cli | github
+--user_id           User ID from workflows/directory.csv (CLI mode)
+--issue             Issue text (CLI mode)
+--llm_intermediate  Use LLM to synthesize evidence → steps (optional)
+--llm_propose       Use LLM to generate summary/plan text (optional)
+--github_stage      propose | execute (GitHub mode)
 ```
---mode          cli | github
---user_id       User ID from directory.csv (required in CLI mode)
---retriever     keyword | vector | hybrid  (default: hybrid)
---hybrid_alpha  0.0–1.0; weight on keyword vs vector  (default: 0.4)
---top_k         Retrieved sections per query  (default: 5)
---llm_intermediate   Use gpt-4o-mini for step synthesis
---llm_propose        Use gpt-4o-mini for comment summary
---github_stage  propose | execute  (default: propose)
+
+<details> 
+<summary><b>Advanced retrieval flags</b></summary>
+
+```text
+--retriever     keyword | vector | hybrid   (default: hybrid)
+--hybrid_alpha  0.0–1.0  (default: 0.4)
+--top_k         Retrieved sections per query (default: 5)
 ```
+</details> 
 
 ---
 
 ## Governance & Observability
+
+- Each run writes a structured **audit record** (JSONL) capturing role, allowed tiers, citations, triage, approvals, and execution outcomes.
+- An **Audit Rollup** GitHub Action aggregates recent runs into a SQL-backed report (approvals, ACL access by role, latency/cost, top cited runbooks).
+
+<details>
+<summary><b>Details: audit records + rollup queries</b></summary>
 
 Every workflow run produces two layers of audit output — no external database required.
 
@@ -322,35 +345,30 @@ A separate `Audit Rollup` workflow ([`.github/workflows/audit_rollup.yml`](.gith
 
 The report is rendered on the rollup run's Job Summary page and also uploaded as a downloadable artifact (`audit-rollup-{run_id}`). No data is committed back to the repo.
 
+</details>
 ---
 
-## Limitations
+## Limitations (demo scope)
 
-- **GitHub Issues only.** No integrations with Jira, ServiceNow, or other ticketing systems.
-- **Execute stage is lightweight by design.** No ML deps in the execute workflow — Slack urgent steps rely on a hidden HTML comment embedded during propose, with keyword-only fallback for older issues.
-- **Comment pagination not implemented.** Issues with more than 100 comments may miss the plan or approve comment.
-- **Single-repo deployment.** No multi-tenant or multi-repo support.
-- **Vector index is prebuilt.** Run `--rebuild_index` to regenerate after adding documents.
-- **Approval is a single APPROVE comment.** No timeout, no escalation path, no multi-party signature.
+- **GitHub Issues only** as the ticketing surface (no Jira/ServiceNow integrations).
+- **Single-repo, single-tenant demo** (no multi-tenant policies or multi-repo deployment).
+- **Approval model is minimal** (single `APPROVE` comment; no timeout/escalation or multi-party signatures).
+- **Vector index is prebuilt** for demo speed (rebuild required after adding documents).
+- **Notifications are optional** (Slack alerts require webhook configuration).
 
 ---
 
 ## Roadmap
 
 - [ ] Jira / ServiceNow connector (intake + write-back)
-- [ ] Multi-tenant: per-team ACL policies and knowledge bases
-- [ ] Online metrics dashboard (latency, ACL violation rate, user feedback)
-- [ ] Automatic rollback on ACL violation detection
-- [ ] Multi-party approval signatures (e.g., manager + Security for restricted resources)
-- [ ] Comment pagination (>100 comments)
+- [ ] Multi-party approval (e.g., manager + Security for restricted resources)
 - [ ] Re-ranking layer (cross-encoder) on top of hybrid retrieval
-- [ ] LLM-as-judge groundedness scoring in eval harness
 
 ---
 
 ## License / Disclaimer
 
-This is a portfolio/demo project. Runbooks and directory data are synthetic. Not intended for production use without security review.
+Portfolio/demo system with synthetic runbooks and directory data; not intended for production use without security review.
 
 ---
 
