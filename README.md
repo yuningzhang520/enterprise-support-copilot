@@ -2,7 +2,7 @@
 
 **Turns IT tickets into resolution guidance grounded in an internal knowledge base, using multi-step workflow orchestration to reduce back-and-forth. Designed for enterprise safety and governance.**
 
-▶️ **Demo video (3:30):** https://youtu.be/s48JH07sqMo
+▶️ **Demo video (5:44):** https://youtu.be/s48JH07sqMo
 
 [![Demo video](assets/demo_thumb.png)](https://youtu.be/s48JH07sqMo)
 
@@ -105,6 +105,7 @@ High-level: GitHub Issue → **Propose** (ACL filter → hybrid retrieval → ci
 
 <details>
 <summary><b>Details: workflow stages + component map</b></summary>
+
 ```
 GitHub Issue
      │
@@ -187,6 +188,7 @@ python3 scripts/eval_retrieval.py
 
 <details>
 <summary><b>Golden set schema (29 cases)</b></summary>
+
 **29 test cases** in `golden_set/golden_set.jsonl`. Each case specifies:
 
 | Field | What it checks |
